@@ -74,8 +74,14 @@ if [ -f "$FAIL_ONCE" ]; then
 fi
 name=$(basename "$PWD")
 case "$name" in
-  wt-*-worker) printf 'one\\n' > worker.txt ;;
-  wt-*-worker2) printf 'two\\n' > worker2.txt ;;
+  wt-*-worker)
+    printf 'one\\n' > worker.txt
+    "$QA_QA_BIN" learn add --run "$QA_RUN_ID" --step "$QA_STEP" --job "$QA_JOB" --attempt "$QA_ATTEMPT" --kind workflow --summary "worker setup gotcha" >/dev/null
+    ;;
+  wt-*-worker2)
+    grep -q "worker setup gotcha" "$1" || { echo "missing learning in prompt" >&2; exit 8; }
+    printf 'two\\n' > worker2.txt
+    ;;
 esac
 `,
   );
@@ -143,6 +149,12 @@ jobs:
     readFileSync(join(target, ".qa", "runs", done.run_id, "wt-2-worker2", "worker2.txt"), "utf8"),
     "two\n",
   );
+  const learnings = JSON.parse(run(qa, ["learn", "list", "--json"], target, env).stdout) as Array<{
+    id: string;
+    summary: string;
+  }>;
+  assert.equal(learnings.length, 1);
+  assert.equal(learnings[0]?.summary, "worker setup gotcha");
 
   const cleanup = run(qa, ["cleanup", "--force"], target, env);
   assert.equal(cleanup.code, 0, cleanup.stdout + cleanup.stderr);

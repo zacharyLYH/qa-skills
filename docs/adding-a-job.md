@@ -24,12 +24,14 @@ setup: []              # optional; e.g. npm ci
 gate:
   commands: []
   require_changes: false
-  require_findings: true
+  require_findings: false
 ---
 ```
 
 A ready job needs at least one gate: `commands`, `require_changes`, or `require_findings`.
-For a fix job, start with `require_changes: true` and add the project's test command.
+Gate policy is per job, not global. A fix job usually wants `require_changes: true` plus the
+project's test command. An audit job may allow zero findings if "clean" is a valid outcome; set
+`require_findings: true` only when the lens must produce evidence.
 
 ## 3. Write the lens
 
@@ -86,6 +88,17 @@ Status defaults to `open`; use `wontfix` only after a human decision.
 
 Downstream prompts inline prior findings and tell jobs not to re-raise `wontfix` or re-report
 `fixed`. Set `qa findings set f-0007 --status wontfix` during review to make that stick.
+
+If the job hits a non-obvious workflow/environment/test gotcha that cost real time, log one
+learning for later jobs:
+
+```sh
+"$QA_QA_BIN" learn add --run "$QA_RUN_ID" --step "$QA_STEP" --job "$QA_JOB" \
+  --attempt "$QA_ATTEMPT" --kind workflow --summary "what was not obvious"
+```
+
+Do not log obvious repo facts or normal setup. The orchestrator owns the file and injects it into
+later prompts.
 
 ## 6. Test it
 

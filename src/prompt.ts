@@ -1,4 +1,4 @@
-import type { Finding } from "./types.ts";
+import type { Finding, Learning } from "./types.ts";
 import type { RunState, StepState } from "./types.ts";
 import { shellQuote } from "./util.ts";
 
@@ -7,6 +7,7 @@ export interface PromptContext {
   step: StepState;
   parentCommit: string;
   priorFindings: Finding[];
+  priorLearnings: Learning[];
   qaBin: string;
 }
 
@@ -25,8 +26,21 @@ function findingsBlock(findings: Finding[]): string {
   return lines.join("\n");
 }
 
+function learningsBlock(learnings: Learning[]): string {
+  if (learnings.length === 0) return "_No learnings from earlier jobs._";
+  const shown = learnings.slice(-50);
+  const lines = shown.map((learning) => {
+    const details = learning.details ? ` — ${learning.details}` : "";
+    return `- ${learning.id} [${learning.kind}] step ${learning.step}/${learning.job}: ${learning.summary}${details}`;
+  });
+  if (learnings.length > shown.length) {
+    lines.push(`- ... ${learnings.length - shown.length} older learnings omitted; read learnings.jsonl.`);
+  }
+  return lines.join("\n");
+}
+
 export function buildPrompt(context: PromptContext): string {
-  const { run, step, parentCommit, priorFindings, qaBin } = context;
+  const { run, step, parentCommit, priorFindings, priorLearnings, qaBin } = context;
   const qa = shellQuote(qaBin);
   const gateLines =
     step.gate.commands.length > 0
@@ -76,10 +90,19 @@ ${modeRules.map((rule) => `- ${rule}`).join("\n")}
   \`${qa} findings list --run ${run.run_id}\`
 - Do not re-raise findings marked \`wontfix\`. Do not re-report findings marked \`fixed\`.
 - Exit 0 only when the job is complete. A non-zero exit fails the job immediately.
+- If you hit a non-obvious workflow, environment, or test gotcha that cost real time, leave one
+  short learning for later jobs:
+  \`${qa} learn add --run ${run.run_id} --step ${step.step} --job ${step.job} --attempt ${step.attempts} --kind workflow --summary "<what was not obvious>"\`
+  Do not log obvious repo facts, normal setup, or anything readable in the code. Target only
+  errors that sent you down a rabbit hole.
 
 ## Findings from earlier jobs
 
 ${findingsBlock(priorFindings)}
+
+## Learnings from earlier attempts
+
+${learningsBlock(priorLearnings)}
 
 ## Exit gate (runner-enforced after you exit)
 

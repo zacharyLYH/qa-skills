@@ -55,6 +55,8 @@ const VALUE_FLAGS = new Set([
   "file",
   "line",
   "summary",
+  "details",
+  "kind",
   "note",
   "config",
   "model",

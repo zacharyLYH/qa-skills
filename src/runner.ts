@@ -19,6 +19,7 @@ import {
   readFindings,
   setFindingStatus,
 } from "./findings.ts";
+import { addLearning, formatLearning, readLearnings } from "./learnings.ts";
 import {
   applyPatch,
   branchDelete,
@@ -52,6 +53,7 @@ import {
   ensureRunLayout,
   findingsPath,
   lastCompletedStep,
+  learningsPath,
   loadState,
   nextOpenStep,
   purgeRun,
@@ -105,6 +107,7 @@ function stepEnv(state: RunState, step: StepState): NodeJS.ProcessEnv {
     QA_WORKTREE: step.worktree ?? "",
     QA_QA_BIN: qaBin(),
     QA_FINDINGS: findingsPath(state.repo_root, state.run_id),
+    QA_LEARNINGS: learningsPath(state.repo_root, state.run_id),
   };
 }
 
@@ -302,11 +305,17 @@ async function executeSteps(
           finding.step < step.step ||
           (finding.step === step.step && finding.attempt < step.attempts),
       );
+      const learnings = readLearnings(root, state.run_id).filter(
+        (learning) =>
+          learning.step < step.step ||
+          (learning.step === step.step && learning.attempt < step.attempts),
+      );
       const prompt = buildPrompt({
         run: state,
         step,
         parentCommit: prior,
         priorFindings: findings,
+        priorLearnings: learnings,
         qaBin: qaBin(),
       });
       const promptAbs = join(runDir(root, state.run_id), "prompts", `${step.step}-${step.job}.md`);
@@ -795,6 +804,52 @@ export async function cmdFindings(args: ParsedArgs): Promise<number> {
   throw new QaError("Usage: qa findings add|list|set ...");
 }
 
+export async function cmdLearn(args: ParsedArgs): Promise<number> {
+  const root = await mainWorktreeRoot(process.cwd());
+  const runSpec = flagString(args, "run") ?? process.env.QA_RUN_ID;
+  const state = resolveRun(root, runSpec);
+  const sub = args.positionals[0];
+
+  if (sub === "add") {
+    const job = flagString(args, "job") ?? process.env.QA_JOB;
+    assert(job !== undefined, "learn add needs --job (or QA_JOB)");
+    const stepRaw = flagString(args, "step") ?? process.env.QA_STEP;
+    assert(stepRaw !== undefined, "learn add needs --step (or QA_STEP)");
+    if (!/^\d+$/.test(stepRaw)) throw new QaError("--step must be a number");
+    const attemptRaw = flagString(args, "attempt") ?? process.env.QA_ATTEMPT ?? "0";
+    if (!/^\d+$/.test(attemptRaw)) throw new QaError("--attempt must be a number");
+    const summary = flagString(args, "summary");
+    assert(summary !== undefined, "learn add needs --summary");
+    const learning = addLearning(root, state.run_id, {
+      run: state.run_id,
+      job,
+      step: Number(stepRaw),
+      attempt: Number(attemptRaw),
+      kind: flagString(args, "kind") ?? "gotcha",
+      summary,
+      details: flagString(args, "details"),
+    });
+    console.log(`${learning.id} logged.`);
+    return 0;
+  }
+
+  if (sub === "list") {
+    const learnings = readLearnings(root, state.run_id);
+    if (flagBool(args, "json")) {
+      console.log(JSON.stringify(learnings, null, 2));
+      return 0;
+    }
+    if (learnings.length === 0) {
+      console.log("No learnings.");
+      return 0;
+    }
+    for (const learning of learnings) console.log(formatLearning(learning));
+    return 0;
+  }
+
+  throw new QaError("Usage: qa learn add|list ...");
+}
+
 export async function cmdDoctor(args: ParsedArgs): Promise<number> {
   let root: string | null = null;
   try {
@@ -909,6 +964,7 @@ Usage:
   qa resume [--run <id>]
   qa cleanup [--run <id>] [--force] [--keep-artifacts]
   qa findings add|list|set ...
+  qa learn add|list ...
   qa config [--json]
 
 Runs live under .qa/runs/<run_id>/ in the target repo.

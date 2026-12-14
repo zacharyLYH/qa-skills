@@ -131,6 +131,20 @@ export interface RunState {
   apply?: ApplyInfo;
 }
 
+export type LearningKind = "workflow" | "environment" | "test" | "gotcha";
+
+export interface Learning {
+  id: string;
+  run: string;
+  step: number;
+  job: string;
+  attempt: number;
+  kind: LearningKind;
+  summary: string;
+  details?: string;
+  created_at: string;
+}
+
 export interface Finding {
   id: string;
   run: string;

@@ -19,20 +19,18 @@ defaults:
   setup: []
 
 harnesses:
-  opencode:
+  opencode:            # default: no auto-approval
     model:
-    launch:
-      - opencode
-      - run
-      - --auto
-      - "{prompt}"
-  codex:
+    launch: [opencode, run, "{prompt}"]
+  opencode-auto:       # opt in per job; no OS sandbox
     model:
-    launch:
-      - codex
-      - exec
-      - --full-auto
-      - "{prompt}"
+    launch: [opencode, run, --auto, "{prompt}"]
+  codex:               # read-only OS sandbox
+    model:
+    launch: [codex, exec, --sandbox, read-only, "{prompt}"]
+  codex-auto:          # workspace-write OS sandbox, network off by default
+    model:
+    launch: [codex, exec, --sandbox, workspace-write, "{prompt}"]
 
 jobs:
   - bug-hunter
@@ -63,6 +61,11 @@ registry in a target `.qa/qa.yaml` to use a subset or different order.
 
 Each harness is an argv list. No shell is involved, so avoid pipes and redirects; wrap in
 `sh -c` explicitly if you need them.
+
+Approval is opt-in per job: leave `defaults.harness: opencode`, then set
+`harness: opencode-auto` or `harness: codex-auto` in the jobs that need unattended edits.
+`codex` variants use a real OS sandbox (`read-only` or `workspace-write`); OpenCode auto is a
+permission mode, not isolation. See [Sandboxing](sandboxing.md).
 
 Substitutions:
 
@@ -127,7 +130,7 @@ harnesses:
     launch:
       - opencode
       - run
-      - --auto
+      - --auto # opt-in: unattended edits, no OS sandbox
       - --model
       - "{model}"
       - "{prompt}"

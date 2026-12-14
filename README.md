@@ -44,6 +44,7 @@ Order is the queue. Indices come from `qa list`. Each job runs once per run.
 | `qa resume [--run <id>]` | Reset failed worktree and continue |
 | `qa cleanup [--force] [--keep-artifacts]` | Remove worktrees, branches, run state |
 | `qa findings add\|list\|set` | Cross-job findings memory |
+| `qa learn add\|list` | Non-obvious workflow/environment/test gotchas |
 | `qa config [--json]` | Show resolved config paths and registry |
 
 ## What gets created
@@ -55,6 +56,7 @@ Order is the queue. Indices come from `qa list`. Each job runs once per run.
   runs/<run_id>/
     state.json               # frozen plan, step status, refs, gate results
     findings.jsonl           # findings shared across steps
+    learnings.jsonl          # non-obvious gotchas passed to later steps
     snapshot.patch           # dirty working tree snapshot
     definitions/<k>-<job>.md # frozen JOB.md copies
     prompts/<k>-<job>.md
@@ -82,7 +84,7 @@ setup: []              # optional per-worktree setup, e.g. npm ci
 gate:
   commands: ["npm test"]
   require_changes: false
-  require_findings: true
+  require_findings: false # set true only if the lens must produce output
 ---
 ```
 
@@ -100,8 +102,9 @@ See [Configuration](docs/config.md).
 
 ## Safety notes
 
-- Headless CLIs need auto-approval (examples use `opencode run --auto`, `codex exec --full-auto`).
-  The isolation boundary is the throwaway worktree, not permissions.
+- Approval is opt-in per job: default harnesses do not auto-approve. Set `harness: opencode-auto`
+  or `harness: codex-auto` on jobs that need unattended edits. The throwaway worktree is the
+  isolation boundary, not the permission prompt. See [Sandboxing](docs/sandboxing.md).
 - Fresh worktrees do not inherit ignored files such as `node_modules`. Add `setup` commands
   (for example `npm ci`) when the gate needs dependencies.
 - `apply` refuses if the branch or HEAD moved since the run started. Use `--force` only when you
@@ -113,5 +116,6 @@ See [Configuration](docs/config.md).
 - [Architecture](docs/architecture.md)
 - [Configuration](docs/config.md)
 - [Adding a job](docs/adding-a-job.md)
+- [Sandboxing](docs/sandboxing.md)
 - [Workflow and skill boundary](docs/workflow.md)
 - [PRD](PRD.md)

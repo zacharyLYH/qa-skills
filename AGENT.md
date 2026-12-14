@@ -22,6 +22,7 @@ The conversational skill is a later layer.
 5. A failed job halts the queue. Keep worktrees 1..k-1 and the failed worktree for inspection.
 6. `resume` resets the failed worktree to the previous checkpoint. Partial edits are discarded.
 7. Findings are the cross-job memory. Downstream jobs must respect `wontfix` and `fixed`.
+   Learnings are the second memory: only non-obvious rabbit holes, written via `qa learn add`.
 8. Config is layered: tool `qa.yaml` + `<target>/.qa/qa.yaml` overrides. Run state freezes the resolved
    plan so edits mid-run cannot change later steps.
 9. Keep dependencies tiny. Runner currently uses Node + `yaml` only.

@@ -89,6 +89,15 @@ the job not to re-raise `wontfix` or re-report `fixed`.
 
 Findings are attempt-scoped. A resumed step must log fresh findings if its gate requires them.
 
+## Learnings memory
+
+`learnings.jsonl` is the second shared file, for non-obvious workflow/environment/test gotchas that
+cost an agent real time. Agents write through `qa learn add`; the orchestrator owns the file,
+IDs, filtering, and prompt injection. Later steps receive all earlier learnings. This is not a
+scratchpad: obvious repo facts, normal setup, and anything readable from code do not belong here.
+
+A resumed step receives learnings from earlier steps and earlier attempts of itself.
+
 ## Apply semantics
 
 The base snapshot includes the current working tree, including tracked modifications and

@@ -7,7 +7,7 @@ setup: []
 gate:
   commands: []
   require_changes: false
-  require_findings: true
+  require_findings: false
 ---
 
 # Adversarial reviewer

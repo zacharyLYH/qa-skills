@@ -10,21 +10,38 @@ defaults:
 #   {prompt} {prompt_file} {workdir} {model} {job} {step} {run_id} {qa}
 # Keep launch as an argv list; no shell is involved.
 harnesses:
+  # Default: no auto-approval. Pick a job-specific harness below to opt in.
   opencode:
     # Set model and add "--model", "{model}" below when you want to pin a model.
     model:
     launch:
       - opencode
       - run
+      - "{prompt}"
+  opencode-auto:
+    model:
+    launch:
+      - opencode
+      - run
       - --auto
       - "{prompt}"
+  # Codex has a real OS sandbox. read-only is the safe default for audit jobs.
   codex:
-    # Same pattern: model: provider/model plus --model "{model}" in launch.
     model:
     launch:
       - codex
       - exec
-      - --full-auto
+      - --sandbox
+      - read-only
+      - "{prompt}"
+  # workspace-write = edits inside the worktree, no network by default.
+  codex-auto:
+    model:
+    launch:
+      - codex
+      - exec
+      - --sandbox
+      - workspace-write
       - "{prompt}"
 
 # Numbered job registry. The menu index is the list position (1..N).

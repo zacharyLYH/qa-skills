@@ -38,18 +38,20 @@ These are the judgement calls the engine currently makes. Change the engine if t
 
 1. **Per-repo config.** Layered: global personas + optional `<repo>/.qa/qa.yaml` overrides for
    harness, setup, gates, and registry. Chosen because tests are repo-specific.
-2. **Dependency provisioning.** No automatic install. Jobs use `setup` commands. Chosen to keep
-   runs predictable and avoid surprise network use.
+2. **Dependency provisioning.** No automatic install. Jobs figure it out from first principles and
+   use `setup` commands when needed. Non-obvious gotchas go into `learnings.jsonl` for later jobs,
+   not into the prompt as obvious context.
 3. **Resume semantics.** Reset the failed worktree, do not preserve partial edits. Chosen for
    determinism. Inspect the worktree before resuming.
-4. **Audit gate.** `require_findings` is opt-in per job (stubs enable it). A clean audit can pass
-   without forcing a fake finding if the job disables it.
+4. **Audit gate.** `require_findings` is opt-in per job and encoded in the job/skill contract.
+   A clean audit can pass without forcing a fake finding; output-checker jobs can require evidence.
 5. **Artifacts.** `cleanup` purges logs and findings by default; `--keep-artifacts` keeps the run
    folder after removing worktrees and branches.
 6. **Repeats.** Each job runs once per queue. Use a second run for a second pass.
 7. **Apply scope.** Patch onto the dirty snapshot, uncommitted. No auto-commit, no merge.
-8. **Harness auto-approval.** The harness config decides (`--auto`, `--full-auto`). The isolation
-   boundary is the throwaway worktree.
+8. **Harness auto-approval.** Opt-in per job via `harness: opencode-auto` / `codex-auto`.
+   Codex uses a real OS sandbox; OpenCode auto is only a permission mode. The worktree is the
+   isolation boundary. See [Sandboxing](sandboxing.md).
 
 ## Not in v1
 

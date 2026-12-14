@@ -7,6 +7,7 @@ import {
   cmdDoctor,
   cmdFindings,
   cmdHelp,
+  cmdLearn,
   cmdList,
   cmdResume,
   cmdRun,
@@ -50,6 +51,8 @@ async function main(): Promise<number> {
       return await cmdCleanup(args);
     case "findings":
       return await cmdFindings(args);
+    case "learn":
+      return await cmdLearn(args);
     case "config":
       return await cmdConfig(args);
     default:

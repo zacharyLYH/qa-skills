@@ -36,6 +36,10 @@ export function findingsPath(repoRoot: string, runId: string): string {
   return join(runDir(repoRoot, runId), "findings.jsonl");
 }
 
+export function learningsPath(repoRoot: string, runId: string): string {
+  return join(runDir(repoRoot, runId), "learnings.jsonl");
+}
+
 export function lockPath(repoRoot: string): string {
   return join(qaDir(repoRoot), "lock");
 }
