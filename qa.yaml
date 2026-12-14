@@ -1,0 +1,48 @@
+version: 1
+
+# Global defaults. A target repo can override these in <repo>/.qa/qa.yaml.
+defaults:
+  harness: opencode
+  timeout_minutes: 45
+  setup: []
+
+# Headless launch templates. Substitutions:
+#   {prompt} {prompt_file} {workdir} {model} {job} {step} {run_id} {qa}
+# Keep launch as an argv list; no shell is involved.
+harnesses:
+  opencode:
+    # Set model and add "--model", "{model}" below when you want to pin a model.
+    model:
+    launch:
+      - opencode
+      - run
+      - --auto
+      - "{prompt}"
+  codex:
+    # Same pattern: model: provider/model plus --model "{model}" in launch.
+    model:
+    launch:
+      - codex
+      - exec
+      - --full-auto
+      - "{prompt}"
+
+# Numbered job registry. The menu index is the list position (1..N).
+# Order in this list is the menu order, not the execution order.
+jobs:
+  - bug-hunter
+  - adversarial
+  - smell-complexity
+  - simplifier
+  - outside-the-box
+
+# Optional per-job overrides, also mergeable from <repo>/.qa/qa.yaml.
+# job_overrides:
+#   simplifier:
+#     harness: codex
+#     model: gpt-5.1-codex
+#     setup:
+#       - npm ci
+#     gate:
+#       commands:
+#         - npm test

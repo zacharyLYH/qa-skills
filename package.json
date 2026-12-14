@@ -1,0 +1,26 @@
+{
+  "name": "qa-hyphen-scale",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Portable chained-worktree QA runner",
+  "bin": {
+    "qa": "bin/qa"
+  },
+  "scripts": {
+    "qa": "node src/cli.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts",
+    "smoke": "scripts/smoke.sh"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "dependencies": {
+    "yaml": "^2.8.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "typescript": "^5.9.3"
+  }
+}
