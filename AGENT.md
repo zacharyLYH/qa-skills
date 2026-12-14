@@ -9,7 +9,7 @@
 
 # This repo
 
-`qa-hyphen-scale` is the deterministic engine + configuration layer for the chained-worktree QA runner.
+`qa-skills` is the deterministic engine + configuration layer for the chained-worktree QA runner.
 The conversational skill is a later layer.
 
 ## Rules

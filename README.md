@@ -1,4 +1,4 @@
-# qa-hyphen-scale
+# qa-skills
 
 Portable chained-worktree QA runner. UI-free, deterministic, one final human gate.
 
