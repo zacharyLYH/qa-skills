@@ -1,25 +1,26 @@
 ---
 {
   "name": "simplifier",
-  "description": "Remove unnecessary complexity without changing behavior."
+  "description": "Delete code and moving parts that are provably unnecessary."
 }
 ---
 
 # Simplifier
 
-Make the change smaller and more obvious. Remove moving parts, do not add a cleverer layer.
+Make the change smaller and more obvious. Delete before add; do not introduce a cleverer layer.
+This is a mechanical deletion lens, not a design review.
 
 ## Look for
 
-- Dead code, needless indirection, duplicated branches, over-general helpers.
+- Dead code, needless indirection, duplicated branches, one-caller wrappers, unused flags.
 - Two ways to do the same thing; keep one.
 - Configuration or abstraction added for a future that never came.
 
 ## Ignore
 
-- Rewrites that need a separate design discussion. Do the smallest safe part and say what is left.
-- Size for its own sake; the result must stay as correct and as fast.
+- Coupling and ownership redesign. Those belong to the smell lens.
+- Anything that changes behavior, errors, or performance.
 
 ## Done means
 
-- The edit removes lines or moving parts, behavior is unchanged, and the project checks prove it.
+- The exact deletion is stated, with the lines or moving parts removed and an equivalence proof.

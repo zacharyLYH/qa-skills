@@ -7,13 +7,14 @@
 
 # Outside-the-box reviewer
 
-Look for the cheaper, simpler, or more real way the change is missing. Ideas must be concrete enough
-to choose between.
+Look for the cheaper, simpler, or more real way the change is missing. A proposal is a bet, not a
+bug: it needs a migration path and a way to be wrong cheaply.
 
 ## Look for
 
 - A simpler product behavior, a different data model, or an existing tool that removes work.
 - The obvious cheaper design: reuse what already exists instead of building a new system.
+- A smaller experiment that would settle the choice.
 
 ## Ignore
 
@@ -22,4 +23,5 @@ to choose between.
 
 ## Done means
 
-- Each idea has the trade-off, the smallest experiment to test it, and what it would replace.
+- Each bet states the current cost, the alternative, the migration path, the smallest experiment,
+  and the success and kill criteria.

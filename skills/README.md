@@ -10,7 +10,9 @@ The Critic and Writer skills are not global. They live with their job:
 - `jobs/<name>/writer/SKILL.md`
 
 The orchestrator sends the job's lens (`jobs/<name>/JOB.md`) plus the relevant role skill to each
-worker. See [jobs/README.md](../jobs/README.md).
+worker. Each role skill declares `allowed-tools` in frontmatter: the Critic is read-only
+(`read grep glob bash`), the Writer adds `edit write`. That is the Agent Skills field; enforcement
+still belongs to the harness. See [jobs/README.md](../jobs/README.md).
 
 The engine is fetched, not installed. See the bootstrap section in
 [qa-runner/SKILL.md](qa-runner/SKILL.md): clone or pull the repo and run `src/cli.ts` from the

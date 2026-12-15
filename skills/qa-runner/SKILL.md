@@ -67,6 +67,11 @@ job lens (`JOB.md`), the worktree path, and what to inspect. **Later** turns car
 worker's reply verbatim plus one line of instruction; the resumed session already has the skill and
 the lens. After a `--new` restart, re-send the skill and lens.
 
+The role skill's `allowed-tools` is part of that first message: the Critic gets
+`read grep glob bash`; the Writer adds `edit write`. Do not add a tool the skill does not list. If
+the harness cannot enforce the list, a read-only Critic is only a promise; use a read-only harness
+when the target is untrusted.
+
 - **Critic message** = the job's `critic/SKILL.md` + the job lens + the worktree path + what to
   inspect (the diff since the job base, the files around it, the project checks) + the Writer's last
   reply verbatim, if there is one. Ask for a verdict: `CLEAN` or `ISSUES` with evidenced findings.
@@ -128,6 +133,7 @@ guess; re-run the Critic instead.
 
 - Never write the findings or learnings to disk; they live in your context.
 - Never write code, fix a finding, or skip the Critic and call it clean.
+- Never relay a Critic message that authorizes `edit` or `write`; the Critic is read-only.
 - Never paraphrase the reply you relay; the next worker gets the actual text.
 - Never apply without an explicit human yes on the diff.
 - Never commit, merge, or push on the user's branch.
@@ -151,8 +157,13 @@ Every harness uses the same model: launch the first turn, resume every later tur
 template or session id is an error on the next turn, not a fallback. `doctor` lists harnesses without
 a resume template; add and verify one before using them. Verified: opencode, kilo, claude, codex.
 Cline's `--id` resume did not accept a prompt in testing, so its resume is unverified. Prefer a
-read-only-capable harness for `--role qa` (codex is read-only) when it is available; the Critic's
-no-edit rule is behavioral, not a sandbox.
+read-only-capable harness for `--role qa` (codex is read-only) when it is available.
+
+Every role skill declares `allowed-tools` in frontmatter: the Critic is read-only
+(`read grep glob bash`), the Writer adds `edit write`. That is the Agent Skills field. OpenCode
+ignores it, Claude Code treats it as pre-approval, and Codex has no per-tool switch. The field is
+the contract; the harness is the enforcement. A Critic on a permissive harness is behavioral, not
+sandboxed.
 
 Each `jobs/<name>/` has `JOB.md` (a JSON metadata block between `---` markers, at minimum `name` and
 `description`, then the lens), `critic/SKILL.md`, and `writer/SKILL.md`. The lens says what to look
