@@ -1,21 +1,7 @@
 import { spawn } from "node:child_process";
-import { createWriteStream, lstatSync, readlinkSync, statSync, symlinkSync } from "node:fs";
-import { dirname, join } from "node:path";
-import {
-  QaError,
-  copyPathPreservingSymlink,
-  ensureDir,
-  exec,
-  listDir,
-  pathExists,
-  removeDir,
-} from "./util.ts";
-
-export interface GitResult {
-  code: number;
-  stdout: string;
-  stderr: string;
-}
+import { createWriteStream, statSync } from "node:fs";
+import { dirname } from "node:path";
+import { QaError, ensureDir, exec, pathExists, removeDir } from "./util.ts";
 
 export async function git(
   args: string[],
@@ -69,30 +55,6 @@ export async function isDirty(cwd: string): Promise<boolean> {
   return output.trim().length > 0;
 }
 
-export async function untrackedFiles(cwd: string): Promise<string[]> {
-  const output = await git(["ls-files", "--others", "--exclude-standard", "-z"], cwd);
-  return output.split("\0").filter((entry) => entry.length > 0);
-}
-
-export async function copyUntracked(
-  sourceRoot: string,
-  targetRoot: string,
-  files: string[],
-): Promise<void> {
-  for (const relative of files) {
-    const source = join(sourceRoot, relative);
-    const target = join(targetRoot, relative);
-    if (!pathExists(source)) continue;
-    const stat = lstatSync(source);
-    ensureDir(dirname(target));
-    if (stat.isSymbolicLink()) {
-      symlinkSync(readlinkSync(source), target);
-    } else if (stat.isFile()) {
-      copyPathPreservingSymlink(source, target);
-    }
-  }
-}
-
 export async function applyPatch(
   cwd: string,
   patchFile: string,
@@ -133,10 +95,6 @@ async function gitOutputToFile(cwd: string, args: string[], file: string): Promi
     });
   });
   return statSync(file).size;
-}
-
-export async function writeTrackedPatch(cwd: string, patchFile: string): Promise<number> {
-  return await gitOutputToFile(cwd, ["diff", "--binary", "HEAD"], patchFile);
 }
 
 export async function writeDiff(
@@ -219,8 +177,4 @@ export async function commitAll(worktree: string, message: string): Promise<stri
 export async function isQaStateTracked(cwd: string): Promise<boolean> {
   const output = await git(["ls-files", "--", ".qa/runs", ".qa/lock"], cwd, true);
   return output.trim().length > 0;
-}
-
-export function runWorktrees(runDir: string): string[] {
-  return listDir(runDir).filter((entry) => entry.startsWith("wt-"));
 }

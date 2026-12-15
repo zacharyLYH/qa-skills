@@ -1,21 +1,15 @@
 import { spawn } from "node:child_process";
 import {
-  chmodSync,
-  copyFileSync,
-  createWriteStream,
   existsSync,
-  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
-  readlinkSync,
   realpathSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
   renameSync,
+  rmSync,
+  writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
 
 export class QaError extends Error {
   constructor(message: string) {
@@ -41,6 +35,7 @@ const BOOLEAN_FLAGS = new Set([
   "quiet",
   "allow-detached",
   "3way",
+  "new",
 ]);
 
 const VALUE_FLAGS = new Set([
@@ -48,21 +43,15 @@ const VALUE_FLAGS = new Set([
   "run",
   "to",
   "from",
-  "step",
-  "status",
   "job",
-  "severity",
-  "file",
-  "line",
-  "summary",
-  "details",
-  "kind",
-  "note",
+  "role",
+  "message-file",
+  "max-rounds",
+  "session",
   "config",
   "model",
   "harness",
   "timeout",
-  "attempt",
 ]);
 
 export function parseArgv(argv: string[]): ParsedArgs {
@@ -71,8 +60,8 @@ export function parseArgv(argv: string[]): ParsedArgs {
   let command = "";
   let endOfFlags = false;
 
-  for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i] ?? "";
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index] ?? "";
     if (endOfFlags) {
       if (!command) command = token;
       else positionals.push(token);
@@ -88,10 +77,10 @@ export function parseArgv(argv: string[]): ParsedArgs {
     }
     if (token.startsWith("--")) {
       const raw = token.slice(2);
-      const eq = raw.indexOf("=");
-      const name = eq === -1 ? raw : raw.slice(0, eq);
-      if (eq !== -1) {
-        flags.set(name, raw.slice(eq + 1));
+      const equalsAt = raw.indexOf("=");
+      const name = equalsAt === -1 ? raw : raw.slice(0, equalsAt);
+      if (equalsAt !== -1) {
+        flags.set(name, raw.slice(equalsAt + 1));
         continue;
       }
       if (BOOLEAN_FLAGS.has(name)) {
@@ -99,17 +88,13 @@ export function parseArgv(argv: string[]): ParsedArgs {
         continue;
       }
       if (VALUE_FLAGS.has(name)) {
-        const next = argv[i + 1];
-        if (next === undefined || next.startsWith("--")) {
-          throw new QaError(`--${name} needs a value`);
-        }
+        const next = argv[index + 1];
+        if (next === undefined || next.startsWith("--")) throw new QaError(`--${name} needs a value`);
         flags.set(name, next);
-        i += 1;
+        index += 1;
         continue;
       }
-      // Unknown flags become booleans; this keeps forward compatibility cheap.
-      flags.set(name, true);
-      continue;
+      throw new QaError(`unknown flag --${name}`);
     }
     if (!command) command = token;
     else positionals.push(token);
@@ -135,15 +120,14 @@ export function makeRunId(): string {
   const stamp = new Date()
     .toISOString()
     .replace(/[-:]/g, "")
-    .replace(/\.\d+Z$/, "Z")
-    .replace("T", "-")
-    .replace("Z", "");
+    .replace(/\.\d+Z$/, "")
+    .replace("T", "-");
   const random = Math.random().toString(16).slice(2, 6).padEnd(4, "0");
   return `${stamp}-${random}`;
 }
 
-export function shortSha(sha: string | null | undefined): string {
-  return sha ? sha.slice(0, 7) : "-";
+export function shortSha(value: string | null | undefined): string {
+  return value ? value.slice(0, 7) : "-";
 }
 
 export function shellQuote(value: string): string {
@@ -169,9 +153,9 @@ export function writeText(path: string, content: string): void {
 
 export function writeJsonAtomic(path: string, value: unknown): void {
   ensureDir(dirname(path));
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-  renameSync(tmp, path);
+  const temporary = `${path}.${process.pid}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+  renameSync(temporary, path);
 }
 
 export function readJson<T>(path: string): T {
@@ -187,17 +171,6 @@ export function removeDir(path: string): void {
   rmSync(path, { recursive: true, force: true });
 }
 
-export function copyPathPreservingSymlink(source: string, target: string): void {
-  ensureDir(dirname(target));
-  const stat = lstatSync(source);
-  if (stat.isSymbolicLink()) {
-    symlinkSync(readlinkSync(source), target);
-    return;
-  }
-  copyFileSync(source, target);
-  chmodSync(target, stat.mode);
-}
-
 export function realpathOrSelf(path: string): string {
   try {
     return realpathSync(path);
@@ -206,17 +179,8 @@ export function realpathOrSelf(path: string): string {
   }
 }
 
-export function stripTrailingSlash(path: string): string {
-  return path.length > 1 && path.endsWith("/") ? path.slice(0, -1) : path;
-}
-
-export function joinFrom(root: string, ...parts: string[]): string {
-  return join(root, ...parts);
-}
-
 export function describeError(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  return String(error);
+  return error instanceof Error ? error.message : String(error);
 }
 
 export function assert(condition: unknown, message: string): asserts condition {
@@ -226,12 +190,9 @@ export function assert(condition: unknown, message: string): asserts condition {
 export interface ExecOptions {
   cwd: string;
   env?: NodeJS.ProcessEnv;
-  logPath?: string;
   timeoutMs?: number;
   stream?: boolean;
   quiet?: boolean;
-  input?: string;
-  captureLimit?: number;
 }
 
 export interface ExecResult {
@@ -241,31 +202,19 @@ export interface ExecResult {
   timedOut: boolean;
 }
 
-const DEFAULT_CAPTURE_LIMIT = 2 * 1024 * 1024;
+const CAPTURE_LIMIT = 2 * 1024 * 1024;
 
-function appendLimited(current: string, chunk: string, limit: number): string {
+function appendLimited(current: string, chunk: string): string {
   const next = current + chunk;
-  if (next.length <= limit) return next;
-  return next.slice(next.length - limit);
+  return next.length <= CAPTURE_LIMIT ? next : next.slice(next.length - CAPTURE_LIMIT);
 }
 
-export async function exec(
-  command: string,
-  args: string[],
-  options: ExecOptions,
-): Promise<ExecResult> {
-  const limit = options.captureLimit ?? DEFAULT_CAPTURE_LIMIT;
-  let logStream: ReturnType<typeof createWriteStream> | null = null;
-  if (options.logPath) {
-    ensureDir(dirname(options.logPath));
-    logStream = createWriteStream(options.logPath, { flags: "a" });
-  }
-
+export async function exec(command: string, args: string[], options: ExecOptions): Promise<ExecResult> {
   return await new Promise<ExecResult>((resolve, reject) => {
     const child = spawn(command, args, {
       cwd: options.cwd,
       env: { ...process.env, ...options.env },
-      stdio: ["pipe", "pipe", "pipe"],
+      stdio: ["ignore", "pipe", "pipe"],
       detached: process.platform !== "win32",
     });
 
@@ -281,28 +230,24 @@ export async function exec(
 
     child.stdout?.on("data", (chunk: Buffer) => {
       const text = chunk.toString("utf8");
-      stdout = appendLimited(stdout, text, limit);
-      logStream?.write(text);
+      stdout = appendLimited(stdout, text);
       if (options.stream) write(process.stdout, text);
     });
     child.stderr?.on("data", (chunk: Buffer) => {
       const text = chunk.toString("utf8");
-      stderr = appendLimited(stderr, text, limit);
-      logStream?.write(text);
+      stderr = appendLimited(stderr, text);
       if (options.stream) write(process.stderr, text);
     });
 
     child.on("error", (error) => {
       if (timer) clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
-      logStream?.end();
       reject(new QaError(`Cannot run ${command}: ${error.message}`));
     });
 
     if (options.timeoutMs && options.timeoutMs > 0) {
       timer = setTimeout(() => {
         timedOut = true;
-        logStream?.write(`\n[qa] timeout after ${options.timeoutMs}ms\n`);
         try {
           if (child.pid) process.kill(-child.pid, "SIGTERM");
         } catch {
@@ -320,26 +265,10 @@ export async function exec(
       timer.unref();
     }
 
-    if (options.input !== undefined) {
-      child.stdin?.end(options.input);
-    } else {
-      child.stdin?.end();
-    }
-
     child.on("close", (code) => {
       if (timer) clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
-      logStream?.end();
       resolve({ code: code ?? 1, stdout, stderr, timedOut });
     });
   });
-}
-
-export function formatDuration(startIso: string, endIso: string): string {
-  const ms = Math.max(0, Date.parse(endIso) - Date.parse(startIso));
-  const seconds = Math.round(ms / 1000);
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  const rest = seconds % 60;
-  return `${minutes}m${rest}s`;
 }

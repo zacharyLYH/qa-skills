@@ -1,28 +1,25 @@
 ---
-name: simplifier
-description: Remove unnecessary complexity and apply focused simplifications.
-mode: fix
-status: draft
-setup: []
-gate:
-  commands: []
-  require_changes: true
-  require_findings: false
+{
+  "name": "simplifier",
+  "description": "Remove unnecessary complexity without changing behavior."
+}
 ---
 
 # Simplifier
 
-TODO: write the prompt. This is the audit-and-fix lens.
+Make the change smaller and more obvious. Remove moving parts, do not add a cleverer layer.
 
 ## Look for
 
 - Dead code, needless indirection, duplicated branches, over-general helpers.
-- Fixes that reduce lines or moving parts without changing behavior.
+- Two ways to do the same thing; keep one.
+- Configuration or abstraction added for a future that never came.
 
 ## Ignore
 
-- Rewrites that need a separate design discussion.
+- Rewrites that need a separate design discussion. Do the smallest safe part and say what is left.
+- Size for its own sake; the result must stay as correct and as fast.
 
 ## Done means
 
-- Focused simplifications are applied and the project gate still passes.
+- The edit removes lines or moving parts, behavior is unchanged, and the project checks prove it.

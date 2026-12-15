@@ -1,33 +1,21 @@
 import { existsSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, isAbsolute, join, resolve as resolvePath } from "node:path";
 import {
   baseConfigPath,
   loadConfig,
-  loadManifest,
   parseJobOrder,
   registrySummary,
-  resolvePlan,
+  resolveJobs,
+  resolveJobByName,
   targetConfigPath,
   toolRoot,
-  type PlannedStep,
 } from "./config.ts";
-import {
-  addFinding,
-  countFindings,
-  filterFindings,
-  formatFinding,
-  readFindings,
-  setFindingStatus,
-} from "./findings.ts";
-import { addLearning, formatLearning, readLearnings } from "./learnings.ts";
 import {
   applyPatch,
   branchDelete,
   commitAll,
-  copyUntracked,
   currentBranch,
   diffFiles,
-  git,
   gitRoot,
   hasCommits,
   hasUnmerged,
@@ -36,32 +24,25 @@ import {
   isQaStateTracked,
   listBranches,
   mainWorktreeRoot,
-  untrackedFiles,
-  writeTrackedPatch,
   worktreeAdd,
   worktreePrune,
   worktreeRemove,
   writeDiff,
 } from "./git.ts";
-import { runHarness, runShell } from "./harness.ts";
-import { buildPrompt } from "./prompt.ts";
+import { runTurn } from "./harness.ts";
 import {
-  absoluteFromRepo,
   acquireLock,
-  completedCommitBefore,
   ensureQaScaffold,
-  ensureRunLayout,
-  findingsPath,
-  lastCompletedStep,
-  learningsPath,
-  loadState,
-  nextOpenStep,
+  ensureRunDir,
+  findJob,
+  lastDoneJob,
+  nextPendingJob,
   purgeRun,
-  resolveRun,
+  resolveQueue,
   runDir,
-  saveState,
-} from "./state.ts";
-import type { GateResult, QaConfig, RunState, StepState } from "./types.ts";
+  saveQueue,
+} from "./queue.ts";
+import type { JobEntry, JobQueue, QaConfig, ResolvedJob, Role } from "./types.ts";
 import {
   QaError,
   assert,
@@ -69,321 +50,89 @@ import {
   exec,
   flagBool,
   flagString,
-  formatDuration,
   isoNow,
   makeRunId,
   pathExists,
   readJson,
-  readText,
   shellQuote,
   shortSha,
-  writeText,
   type ParsedArgs,
 } from "./util.ts";
 
 function parseIntFlag(args: ParsedArgs, name: string): number | undefined {
   const raw = flagString(args, name);
   if (raw === undefined) return undefined;
-  if (!/^\d+$/.test(raw)) throw new QaError(`--${name} must be a number`);
+  assert(/^\d+$/.test(raw), `--${name} must be a number`);
   return Number(raw);
 }
 
-function stepLogPath(runId: string, step: StepState): string {
-  const suffix = step.attempts > 1 ? `.${step.attempts}` : "";
-  return `.qa/runs/${runId}/logs/${step.step}-${step.job}${suffix}.log`;
+async function repoRoot(): Promise<string> {
+  return await mainWorktreeRoot(process.cwd());
 }
 
-function qaBin(): string {
-  return join(toolRoot(), "bin", "qa");
+async function optionalRepoRoot(): Promise<string | null> {
+  try {
+    return await repoRoot();
+  } catch {
+    return null;
+  }
 }
 
-function stepEnv(state: RunState, step: StepState): NodeJS.ProcessEnv {
-  return {
-    QA_RUN_ID: state.run_id,
-    QA_RUN_DIR: runDir(state.repo_root, state.run_id),
-    QA_STEP: String(step.step),
-    QA_JOB: step.job,
-    QA_ATTEMPT: String(step.attempts),
-    QA_WORKTREE: step.worktree ?? "",
-    QA_QA_BIN: qaBin(),
-    QA_FINDINGS: findingsPath(state.repo_root, state.run_id),
-    QA_LEARNINGS: learningsPath(state.repo_root, state.run_id),
-  };
+async function createJobWorktree(
+  root: string,
+  queue: JobQueue,
+  job: JobEntry,
+  baseCommit: string,
+): Promise<void> {
+  await worktreeRemove(root, job.worktree);
+  await branchDelete(root, job.branch);
+  await worktreeAdd(root, job.worktree, job.branch, baseCommit);
+  job.base_commit = baseCommit;
+  saveQueue(root, queue);
 }
 
-function stepDefinition(state: RunState, step: StepState): string {
-  return absoluteFromRepo(state.repo_root, step.definition);
+async function removeRunArtifacts(root: string, queue: JobQueue): Promise<void> {
+  for (const job of [...queue.jobs].reverse()) {
+    await worktreeRemove(root, job.worktree);
+    await branchDelete(root, job.branch);
+  }
+  await worktreePrune(root);
+  for (const branch of await listBranches(root, `qa/${queue.run_id}`)) {
+    await branchDelete(root, branch);
+  }
 }
 
-function stepWorktree(state: RunState, step: StepState): string {
-  assert(step.worktree, `Step ${step.step} has no worktree`);
-  return absoluteFromRepo(state.repo_root, step.worktree);
+async function destroyRun(root: string, queue: JobQueue): Promise<void> {
+  await removeRunArtifacts(root, queue);
+  purgeRun(root, queue.run_id);
 }
 
-function printPlan(config: QaConfig, planned: PlannedStep[]): void {
+function printPlan(config: QaConfig, jobs: ResolvedJob[], maxRounds: number): void {
   console.log(`Config: ${config.basePath}`);
   if (config.targetPath) console.log(`Target override: ${config.targetPath}`);
+  console.log(`Max rounds per job: ${maxRounds}`);
   console.log("Plan:");
-  for (const step of planned) {
-    const model = step.harness.model ? ` (${step.harness.model})` : "";
-    console.log(
-      `  ${step.step}. ${step.job}  ${step.mode}  ${step.harness.name}${model}`,
-    );
-    if (step.gate.commands.length > 0) {
-      for (const command of step.gate.commands) console.log(`     gate: ${command}`);
-    } else {
-      const structural = [
-        step.gate.require_changes ? "changes" : "",
-        step.gate.require_findings ? "findings" : "",
-      ].filter(Boolean);
-      console.log(`     gate: ${structural.join(", ")}`);
-    }
+  for (const [position, job] of jobs.entries()) {
+    console.log(`  ${position + 1}. ${job.name}  ${job.description}`);
+    console.log(`     qa:     ${job.qa_harness.name}`);
+    console.log(`     writer: ${job.writer_harness.name}`);
   }
 }
 
-function makeStepState(planned: PlannedStep): StepState {
-  return {
-    step: planned.step,
-    job: planned.job,
-    description: planned.description,
-    mode: planned.mode,
-    harness: planned.harness,
-    setup: planned.setup,
-    gate: planned.gate,
-    definition: `definitions/${planned.step}-${planned.job}.md`,
-    body: planned.body,
-    status: "pending",
-    attempts: 0,
-    branch: null,
-    worktree: null,
-    commit: null,
-    log: null,
-  };
-}
-
-async function snapshotBase(
-  root: string,
-  state: RunState,
-): Promise<{ commit: string; dirty: boolean; trackedFiles: number; untracked: string[] }> {
-  const runPath = runDir(root, state.run_id);
-  const baseWorktree = absoluteFromRepo(root, state.base_worktree);
-  await worktreeAdd(root, baseWorktree, state.base_branch, state.user_head);
-
-  const patchPath = join(runPath, "snapshot.patch");
-  const patchBytes = await writeTrackedPatch(root, patchPath);
-  const trackedFiles =
-    patchBytes > 0
-      ? (await git(["diff", "--name-only", "HEAD"], root))
-          .split("\n")
-          .filter((line) => line.length > 0).length
-      : 0;
-  if (patchBytes > 0) {
-    await applyPatch(baseWorktree, patchPath);
-  }
-
-  const untracked = await untrackedFiles(root);
-  await copyUntracked(root, baseWorktree, untracked);
-
-  const dirty = trackedFiles > 0 || untracked.length > 0;
-  let commit = state.user_head;
-  if (dirty) {
-    commit = await commitAll(
-      baseWorktree,
-      `qa(${state.run_id}): snapshot working tree\n\nbase: ${state.user_head}\ntracked: ${trackedFiles}\nuntracked: ${untracked.length}`,
-    );
-  }
-
-  return { commit, dirty, trackedFiles, untracked };
-}
-
-async function evaluateGate(
-  state: RunState,
-  step: StepState,
-  logPath: string,
-): Promise<GateResult> {
-  const worktree = stepWorktree(state, step);
-  const env = stepEnv(state, step);
-  const commands = [];
-  let commandsPassed = true;
-
-  for (const command of step.gate.commands) {
-    const outcome = await runShell(command, worktree, logPath, env, `gate: ${command}`);
-    commands.push({ command, exit_code: outcome.code });
-    if (outcome.code !== 0) {
-      commandsPassed = false;
-      break;
-    }
-  }
-
-  const changedOutput = await git(["status", "--porcelain"], worktree);
-  const changedFiles = changedOutput.split("\n").filter((line) => line.trim().length > 0).length;
-  const findings = countFindings(state.repo_root, state.run_id, step.step, step.attempts);
-  const changesOk = !step.gate.require_changes || changedFiles > 0;
-  const findingsOk = !step.gate.require_findings || findings > 0;
-  return {
-    passed: commandsPassed && changesOk && findingsOk,
-    commands,
-    changed_files: changedFiles,
-    findings,
-    require_changes: step.gate.require_changes,
-    require_findings: step.gate.require_findings,
-  };
-}
-
-function gateFailureMessage(gate: GateResult): string {
-  const reasons: string[] = [];
-  const failedCommand = gate.commands.find((command) => command.exit_code !== 0);
-  if (failedCommand) {
-    reasons.push(`gate command failed (${failedCommand.exit_code}): ${failedCommand.command}`);
-  }
-  if (gate.require_changes && gate.changed_files === 0) {
-    reasons.push("exit gate needs a non-empty worktree diff");
-  }
-  if (gate.require_findings && gate.findings === 0) {
-    reasons.push("exit gate needs at least one new finding");
-  }
-  return reasons.join("; ") || "exit gate failed";
-}
-
-async function failStep(
-  state: RunState,
-  step: StepState,
-  message: string,
-): Promise<void> {
-  step.status = "failed";
-  step.failure = message;
-  step.finished_at = isoNow();
-  state.status = "halted";
-  saveState(state.repo_root, state);
-}
-
-async function executeSteps(
-  state: RunState,
-  startIndex: number,
-  quiet: boolean,
-): Promise<boolean> {
-  const root = state.repo_root;
-  for (let i = startIndex; i < state.steps.length; i += 1) {
-    const step = state.steps[i];
-    if (!step) continue;
-    if (step.status === "completed") continue;
-
-    const prior = completedCommitBefore(state, step.step);
-    step.attempts += 1;
-    step.status = "running";
-    step.started_at = isoNow();
-    step.finished_at = undefined;
-    step.failure = undefined;
-    step.gate_result = undefined;
-    step.worktree = `.qa/runs/${state.run_id}/wt-${step.step}-${step.job}`;
-    step.branch = `qa/${state.run_id}/${step.step}-${step.job}`;
-    step.log = stepLogPath(state.run_id, step);
-    saveState(root, state);
-
-    console.log(
-      `\n[qa] step ${step.step}/${state.steps.length}: ${step.job} (${step.mode})  attempt ${step.attempts}`,
-    );
-    if (!quiet) console.log(`[qa] worktree ${step.worktree}`);
-
-    try {
-      // Resume resets the failed worktree. Partial edits are intentionally discarded.
-      await worktreeRemove(root, stepWorktree(state, step));
-      await branchDelete(root, step.branch);
-      await worktreeAdd(root, stepWorktree(state, step), step.branch, prior);
-
-      const env = stepEnv(state, step);
-      const logAbsolute = absoluteFromRepo(root, step.log);
-      for (const command of step.setup) {
-        const outcome = await runShell(command, stepWorktree(state, step), logAbsolute, env, `setup: ${command}`);
-        if (outcome.code !== 0) {
-          throw new QaError(`setup command failed (${outcome.code}): ${command}`);
-        }
-      }
-
-      const findings = readFindings(root, state.run_id).filter(
-        (finding) =>
-          finding.step < step.step ||
-          (finding.step === step.step && finding.attempt < step.attempts),
-      );
-      const learnings = readLearnings(root, state.run_id).filter(
-        (learning) =>
-          learning.step < step.step ||
-          (learning.step === step.step && learning.attempt < step.attempts),
-      );
-      const prompt = buildPrompt({
-        run: state,
-        step,
-        parentCommit: prior,
-        priorFindings: findings,
-        priorLearnings: learnings,
-        qaBin: qaBin(),
-      });
-      const promptAbs = join(runDir(root, state.run_id), "prompts", `${step.step}-${step.job}.md`);
-      writeText(promptAbs, prompt);
-
-      const harness = await runHarness(
-        step,
-        promptAbs,
-        prompt,
-        state,
-        qaBin(),
-        logAbsolute,
-      );
-      if (harness.code !== 0) {
-        throw new QaError(
-          harness.timedOut
-            ? `harness timed out after ${step.harness.timeout_minutes}m`
-            : `harness exited with code ${harness.code}`,
-        );
-      }
-
-      const gate = await evaluateGate(state, step, logAbsolute);
-      step.gate_result = gate;
-      if (!gate.passed) throw new QaError(gateFailureMessage(gate));
-
-      const commit = await commitAll(
-        stepWorktree(state, step),
-        `qa(${state.run_id}/${step.step}-${step.job}): checkpoint\n\njob: ${step.job}\nmode: ${step.mode}\nharness: ${step.harness.name}${
-          step.harness.model ? ` (${step.harness.model})` : ""
-        }\nfindings: ${gate.findings}`,
-      );
-      step.commit = commit;
-      step.status = "completed";
-      step.finished_at = isoNow();
-      saveState(root, state);
-      const elapsed =
-        step.started_at && step.finished_at
-          ? ` in ${formatDuration(step.started_at, step.finished_at)}`
-          : "";
-      console.log(`[qa] step ${step.step} committed ${shortSha(commit)}${elapsed}`);
-    } catch (error) {
-      const message = describeError(error);
-      await failStep(state, step, message);
-      console.error(`\n[qa] step ${step.step} failed: ${message}`);
-      if (step.log) console.error(`[qa] log: ${join(root, step.log)}`);
-      console.error("[qa] queue halted. Inspect, then: qa resume");
-      return false;
-    }
-  }
-
-  state.status = "completed";
-  saveState(root, state);
-  return true;
-}
-
-export async function cmdRun(args: ParsedArgs): Promise<number> {
+export async function cmdInit(args: ParsedArgs): Promise<number> {
   const currentRoot = await gitRoot(process.cwd());
   const root = await mainWorktreeRoot(process.cwd());
-  if (currentRoot !== root) {
-    throw new QaError("Start QA runs from the main checkout, not from a linked worktree.");
-  }
-  const config = loadConfig(root);
-  const spec = flagString(args, "jobs");
-  assert(spec !== undefined, 'Missing --jobs. Example: qa run --jobs "2,1,4"');
-  const planned = resolvePlan(config, parseJobOrder(spec, config));
+  if (currentRoot !== root) throw new QaError("Start runs from the main checkout, not a linked worktree.");
 
+  const config = loadConfig(root);
+  const jobSpec = flagString(args, "jobs");
+  assert(jobSpec !== undefined, 'Missing --jobs. Example: qa init --jobs "2,1,4" --max-rounds 3');
+  const maxRounds = parseIntFlag(args, "max-rounds");
+  assert(maxRounds !== undefined && maxRounds >= 1, "--max-rounds is required and must be at least 1");
+
+  const plannedJobs = resolveJobs(config, parseJobOrder(jobSpec, config));
   if (flagBool(args, "dry-run")) {
-    printPlan(config, planned);
+    printPlan(config, plannedJobs, maxRounds);
     console.log("\nDry run only. Nothing created.");
     return 0;
   }
@@ -393,25 +142,21 @@ export async function cmdRun(args: ParsedArgs): Promise<number> {
   if (!branch && !flagBool(args, "allow-detached")) {
     throw new QaError("Detached HEAD. Check out a feature branch (or pass --allow-detached).");
   }
-  if (await hasUnmerged(root)) {
-    throw new QaError("Resolve unmerged files before starting a QA run.");
-  }
+  if (await hasUnmerged(root)) throw new QaError("Resolve unmerged files before starting a run.");
+  if (await isDirty(root)) throw new QaError("Working tree is dirty. Commit or stash first; runs start from a clean HEAD.");
   if (await isQaStateTracked(root)) {
-    throw new QaError(
-      "QA run state is tracked in Git. Untrack .qa/runs and .qa/lock before running.",
-    );
+    throw new QaError("QA state is tracked in Git. Untrack .qa/runs and .qa/lock before running.");
   }
 
   ensureQaScaffold(root);
   const runId = makeRunId();
   const lock = acquireLock(root, runId);
+  let queue: JobQueue | null = null;
   try {
     const userHead = await headSha(root);
-    ensureRunLayout(root, runId);
-    const baseBranch = `qa/${runId}/0-base`;
-    const baseWorktree = `.qa/runs/${runId}/wt-0-base`;
-    const state: RunState = {
-      version: 1,
+    ensureRunDir(root, runId);
+    queue = {
+      version: 2,
       run_id: runId,
       status: "running",
       created_at: isoNow(),
@@ -420,50 +165,37 @@ export async function cmdRun(args: ParsedArgs): Promise<number> {
       repo_name: basename(root),
       user_branch: branch || "HEAD",
       user_head: userHead,
-      base_branch: baseBranch,
-      base_commit: userHead,
-      base_worktree: baseWorktree,
-      snapshot: { dirty: false, tracked_files: 0, untracked_files: [] },
-      steps: [],
+      max_rounds: maxRounds,
+      jobs: plannedJobs.map((job, position) => ({
+        name: job.name,
+        description: job.description,
+        phase: position === 0 ? "qa" : "pending",
+        round: 1,
+        qa_session_id: null,
+        writer_session_id: null,
+        branch: `qa/${runId}/${job.name}`,
+        worktree: join(runDir(root, runId), `wt-${job.name}`),
+        base_commit: null,
+        commit: null,
+      })),
     };
+    saveQueue(root, queue);
+    const firstJob = queue.jobs[0];
+    assert(firstJob !== undefined, "Run needs at least one job");
+    await createJobWorktree(root, queue, firstJob, userHead);
 
-    for (const step of planned) {
-      state.steps.push(makeStepState(step));
-      writeText(join(runDir(root, runId), `definitions/${step.step}-${step.job}.md`), readText(step.definitionSource));
-    }
-
-    saveState(root, state);
-    console.log(`[qa] run ${runId} on ${state.repo_name} (${state.user_branch})`);
-    console.log("[qa] snapshotting working tree onto 0-base");
-    const snapshot = await snapshotBase(root, state);
-    state.base_commit = snapshot.commit;
-    state.snapshot = {
-      dirty: snapshot.dirty,
-      tracked_files: snapshot.trackedFiles,
-      untracked_files: snapshot.untracked,
-    };
-    saveState(root, state);
-
-    const passed = await executeSteps(state, 0, flagBool(args, "quiet"));
-    if (!passed) return 1;
-
-    console.log(`\n[qa] run ${runId} completed`);
-    console.log(`[qa] review cumulative diff: qa diff --run ${runId}`);
-    console.log(`[qa] apply to ${state.user_branch}: qa apply --run ${runId}`);
+    console.log(`[qa] run ${runId} on ${queue.repo_name} (${queue.user_branch})`);
+    console.log(`[qa] ${queue.jobs.length} job(s), max ${maxRounds} round(s) each`);
+    for (const job of queue.jobs) console.log(`   ${job.name}: ${job.phase}  ${job.worktree}`);
+    console.log(`\n[qa] first turn: qa turn --job ${firstJob.name} --role qa --message-file <file>`);
     return 0;
   } catch (error) {
-    // If setup fails before any step, leave no half-created run behind.
-    const current = (() => {
+    if (queue) {
       try {
-        return loadState(root, runId);
-      } catch {
-        return null;
+        await destroyRun(root, queue);
+      } catch (cleanupError) {
+        console.error(`[qa] cleanup after failed init failed: ${describeError(cleanupError)}`);
       }
-    })();
-    if (current && current.steps.every((step) => step.status === "pending")) {
-      await worktreeRemove(root, absoluteFromRepo(root, current.base_worktree));
-      await branchDelete(root, current.base_branch);
-      purgeRun(root, runId);
     }
     throw error;
   } finally {
@@ -471,184 +203,277 @@ export async function cmdRun(args: ParsedArgs): Promise<number> {
   }
 }
 
-export async function cmdResume(args: ParsedArgs): Promise<number> {
-  const root = await mainWorktreeRoot(process.cwd());
-  const state = resolveRun(root, flagString(args, "run"));
-  if (state.status === "applied" || state.status === "cleaned") {
-    throw new QaError(`Run ${state.run_id} is ${state.status}; start a new run instead.`);
-  }
-  if (!pathExists(absoluteFromRepo(root, state.base_worktree))) {
-    throw new QaError(
-      `Run ${state.run_id} has no base worktree; setup was interrupted. Start a new run or cleanup --force.`,
-    );
-  }
-  const open = nextOpenStep(state);
-  if (!open) {
-    state.status = "completed";
-    saveState(root, state);
-    console.log(`[qa] run ${state.run_id} has no open steps.`);
-    return 0;
-  }
-
-  const lock = acquireLock(root, state.run_id);
-  try {
-    state.status = "running";
-    saveState(root, state);
-    const startIndex = state.steps.findIndex((step) => step.step === open.step);
-    console.log(`[qa] resuming ${state.run_id} at step ${open.step}: ${open.job}`);
-    const passed = await executeSteps(state, startIndex, flagBool(args, "quiet"));
-    return passed ? 0 : 1;
-  } finally {
-    lock.release();
-  }
+function resolvePromptFile(args: ParsedArgs): string {
+  const messageFile = flagString(args, "message-file");
+  assert(messageFile !== undefined, "--message-file is required");
+  const promptFile = isAbsolute(messageFile) ? messageFile : resolvePath(process.cwd(), messageFile);
+  assert(pathExists(promptFile), `Message file not found: ${promptFile}`);
+  return promptFile;
 }
 
-function printRun(state: RunState): void {
-  console.log(`Run: ${state.run_id}`);
-  console.log(`Status: ${state.status}`);
-  console.log(`Repo: ${state.repo_root} (${state.user_branch})`);
-  console.log(`Base: ${state.base_branch} @ ${shortSha(state.base_commit)}`);
-  if (state.snapshot.dirty) {
+function parseRole(args: ParsedArgs): Role {
+  const role = flagString(args, "role");
+  assert(role === "qa" || role === "writer", '--role must be "qa" or "writer"');
+  return role;
+}
+
+export async function cmdTurn(args: ParsedArgs): Promise<number> {
+  const root = await repoRoot();
+  const queue = resolveQueue(root, flagString(args, "run"));
+  if (queue.status === "applied" || queue.status === "cleaned") {
+    throw new QaError(`Run ${queue.run_id} is ${queue.status}; start a new run instead.`);
+  }
+  const jobName = flagString(args, "job");
+  assert(jobName !== undefined, "--job is required");
+  const role = parseRole(args);
+  const promptFile = resolvePromptFile(args);
+
+  const job = findJob(queue, jobName);
+  if (job.phase === "pending") throw new QaError(`Job "${job.name}" is pending; checkpoint the previous job first.`);
+  if (job.phase === "done") throw new QaError(`Job "${job.name}" is done; start the next job.`);
+  assert(job.phase === role, `Job "${job.name}" is in ${job.phase}; expected the ${job.phase} turn.`);
+
+  const config = loadConfig(root);
+  const planned = resolveJobByName(config, job.name);
+  const harness = role === "qa" ? planned.qa_harness : planned.writer_harness;
+  const storedSession = role === "qa" ? job.qa_session_id : job.writer_session_id;
+  const forceNew = flagBool(args, "new");
+  const requestedSession = forceNew ? null : (flagString(args, "session") ?? storedSession);
+  if (!requestedSession && !forceNew && job.round > 1) {
+    if (harness.resume === null) {
+      throw new QaError(
+        `Harness "${harness.name}" has no resume template; every turn after the first must resume. Add one or use --new.`,
+      );
+    }
+    throw new QaError(
+      `No ${role} session id for "${job.name}" round ${job.round}. Save it with qa session or add ${harness.name}.session_id_regex.`,
+    );
+  }
+
+  const result = await runTurn({
+    harness,
+    promptFile,
+    worktree: job.worktree,
+    runId: queue.run_id,
+    job: job.name,
+    role,
+    sessionId: requestedSession,
+    timeoutMinutes: harness.timeout_minutes,
+  });
+
+  const effectiveSession = result.sessionId ?? requestedSession;
+  if (role === "qa") job.qa_session_id = effectiveSession;
+  else job.writer_session_id = effectiveSession;
+
+  const workerOk = result.exitCode === 0 && !result.timedOut;
+  if (workerOk) {
+    if (queue.status === "halted") queue.status = "running";
+    if (role === "qa") {
+      job.phase = "writer";
+    } else {
+      job.phase = "qa";
+      job.round += 1;
+    }
+  } else {
+    queue.status = "halted";
+  }
+  saveQueue(root, queue);
+
+  if (flagBool(args, "json")) {
     console.log(
-      `Snapshot: dirty (${state.snapshot.tracked_files} tracked, ${state.snapshot.untracked_files.length} untracked)`,
+      JSON.stringify(
+        {
+          ok: workerOk,
+          job: job.name,
+          role,
+          round: job.round,
+          phase: job.phase,
+          session_id: effectiveSession,
+          exit_code: result.exitCode,
+          timed_out: result.timedOut,
+          reply: result.reply,
+          stderr: result.stderr,
+        },
+        null,
+        2,
+      ),
     );
   } else {
-    console.log("Snapshot: clean");
+    process.stdout.write(result.reply);
+    if (result.stderr) process.stderr.write(result.stderr);
+    if (!workerOk) console.error(`[qa] ${role} exited ${result.exitCode}${result.timedOut ? " (timeout)" : ""}`);
   }
-  console.log("");
-  for (const step of state.steps) {
-    const elapsed =
-      step.started_at && step.finished_at
-        ? ` ${formatDuration(step.started_at, step.finished_at)}`
-        : "";
-    console.log(
-      `${step.step}. ${step.job.padEnd(18)} ${step.status.padEnd(10)} ${
-        step.commit ? shortSha(step.commit) : "-"
-      }${elapsed}`,
-    );
-    if (step.failure) console.log(`   ${step.failure}`);
-    if (step.log) console.log(`   log: ${step.log}`);
-  }
-  console.log("");
-  const last = lastCompletedStep(state);
-  if (last) {
-    console.log(`Review: qa diff --run ${state.run_id} --to ${last.step}`);
-    console.log(`Apply:  qa apply --run ${state.run_id} --to ${last.step}`);
-  }
-  if (state.status === "halted") console.log(`Resume: qa resume --run ${state.run_id}`);
-  if (state.status === "completed") console.log(`Cleanup after apply: qa cleanup --run ${state.run_id}`);
+  return workerOk ? 0 : 1;
 }
 
-export async function cmdStatus(args: ParsedArgs): Promise<number> {
-  const root = await mainWorktreeRoot(process.cwd());
-  const state = resolveRun(root, flagString(args, "run"));
-  if (flagBool(args, "json")) {
-    console.log(JSON.stringify(state, null, 2));
-    return 0;
-  }
-  printRun(state);
+export async function cmdSessionSet(args: ParsedArgs): Promise<number> {
+  const root = await repoRoot();
+  const queue = resolveQueue(root, flagString(args, "run"));
+  const jobName = flagString(args, "job");
+  assert(jobName !== undefined, "--job is required");
+  const role = parseRole(args);
+  const sessionId = flagString(args, "session");
+  assert(sessionId !== undefined, "--session is required");
+
+  const job = findJob(queue, jobName);
+  if (role === "qa") job.qa_session_id = sessionId;
+  else job.writer_session_id = sessionId;
+  saveQueue(root, queue);
+  console.log(`${job.name} ${role} session: ${sessionId}`);
   return 0;
 }
 
-function resolveStepCommit(state: RunState, step: number): string {
-  if (step === 0) return state.base_commit;
-  const entry = state.steps.find((candidate) => candidate.step === step);
-  if (!entry) throw new QaError(`Step ${step} does not exist`);
-  if (entry.status !== "completed" || !entry.commit) {
-    throw new QaError(`Step ${step} (${entry.job}) is ${entry.status}; no checkpoint to diff`);
+export async function cmdCheckpoint(args: ParsedArgs): Promise<number> {
+  const root = await repoRoot();
+  const queue = resolveQueue(root, flagString(args, "run"));
+  const jobName = flagString(args, "job");
+  assert(jobName !== undefined, "--job is required");
+  if (queue.status === "halted") throw new QaError("Run is halted; resume the current job before checkpointing.");
+  const job = findJob(queue, jobName);
+  assert(job.phase === "qa" || job.phase === "writer", `Job "${job.name}" is ${job.phase}; nothing to checkpoint`);
+  assert(pathExists(job.worktree), `Worktree missing: ${job.worktree}`);
+
+  const commit = await commitAll(job.worktree, `qa(${queue.run_id}/${job.name}): ${job.name} round ${job.round}`);
+  job.commit = commit;
+  job.phase = "done";
+
+  const nextJob = nextPendingJob(queue);
+  if (nextJob) {
+    await createJobWorktree(root, queue, nextJob, commit);
+    nextJob.phase = "qa";
+    console.log(`[qa] checkpointed ${job.name} @ ${shortSha(commit)}; next: ${nextJob.name}`);
+  } else {
+    queue.status = "completed";
+    console.log(`[qa] checkpointed ${job.name} @ ${shortSha(commit)}; run complete`);
   }
-  return entry.commit;
+  saveQueue(root, queue);
+  return 0;
 }
 
-export async function cmdDiff(args: ParsedArgs): Promise<number> {
-  const root = await mainWorktreeRoot(process.cwd());
-  const state = resolveRun(root, flagString(args, "run"));
-  const last = lastCompletedStep(state);
-  const to = parseIntFlag(args, "to") ?? last?.step;
-  if (to === undefined) {
-    console.log("No completed checkpoint to diff yet.");
+function printQueue(queue: JobQueue): void {
+  console.log(`Run: ${queue.run_id}`);
+  console.log(`Status: ${queue.status}`);
+  console.log(`Repo: ${queue.repo_root} (${queue.user_branch})`);
+  console.log(`Head: ${shortSha(queue.user_head)}   Max rounds: ${queue.max_rounds}`);
+  console.log("");
+  for (const job of queue.jobs) {
+    const commit = job.commit ? shortSha(job.commit) : "-";
+    const qaSession = job.qa_session_id ?? "-";
+    const writerSession = job.writer_session_id ?? "-";
+    console.log(
+      `${job.name.padEnd(18)} ${job.phase.padEnd(8)} round ${job.round}  commit ${commit}  qa ${qaSession}  writer ${writerSession}`,
+    );
+    console.log(`   branch:   ${job.branch}`);
+    console.log(`   worktree: ${job.worktree}`);
+  }
+  console.log("");
+  if (queue.status === "running") console.log(`Next: qa turn --job <name> --role <qa|writer> --message-file <file>`);
+  if (queue.status === "completed") {
+    console.log(`Review: qa diff`);
+    console.log(`Apply:  qa apply`);
+  }
+  if (queue.status === "halted") console.log("Resume: read this queue, then continue the current job with its session ids.");
+  if (queue.status === "applied") console.log("Cleanup: qa cleanup");
+}
+
+export async function cmdStatus(args: ParsedArgs): Promise<number> {
+  const root = await repoRoot();
+  const queue = resolveQueue(root, flagString(args, "run"));
+  if (flagBool(args, "json")) {
+    console.log(JSON.stringify(queue, null, 2));
     return 0;
   }
-  const from = parseIntFlag(args, "from") ?? 0;
-  if (from >= to) throw new QaError(`--from ${from} must be lower than --to ${to}`);
-  const fromCommit = resolveStepCommit(state, from);
-  const toCommit = resolveStepCommit(state, to);
-  const diffArgs = ["--no-pager", "diff"];
-  if (!flagBool(args, "patch")) diffArgs.push("--stat");
-  diffArgs.push(fromCommit, toCommit);
-  if (!flagBool(args, "quiet")) console.log(`# ${state.run_id}: step ${from}..${to}`);
-  const result = await runGitStream(root, diffArgs);
-  return result;
+  printQueue(queue);
+  return 0;
 }
 
-async function runGitStream(cwd: string, args: string[]): Promise<number> {
-  const result = await exec("git", args, { cwd, stream: true });
+function commitForJob(queue: JobQueue, ref: string): string {
+  if (ref === "0" || ref === "base") return queue.user_head;
+  const job = findJob(queue, ref);
+  if (!job.commit) throw new QaError(`Job "${job.name}" is ${job.phase}; no checkpoint to diff`);
+  return job.commit;
+}
+
+async function runGitStream(cwd: string, gitArgs: string[]): Promise<number> {
+  const result = await exec("git", gitArgs, { cwd, stream: true });
   return result.code;
 }
 
+export async function cmdDiff(args: ParsedArgs): Promise<number> {
+  const root = await repoRoot();
+  const queue = resolveQueue(root, flagString(args, "run"));
+  const toRef = flagString(args, "to") ?? lastDoneJob(queue)?.name;
+  assert(toRef !== undefined, "No checkpointed job to diff yet.");
+  const fromRef = flagString(args, "from") ?? "0";
+  const fromCommit = commitForJob(queue, fromRef);
+  const toCommit = commitForJob(queue, toRef);
+  if (fromCommit === toCommit) {
+    console.log("No diff.");
+    return 0;
+  }
+  const gitArgs = ["--no-pager", "diff"];
+  if (!flagBool(args, "patch")) gitArgs.push("--stat");
+  gitArgs.push(fromCommit, toCommit);
+  if (!flagBool(args, "quiet")) console.log(`# ${queue.run_id}: ${fromRef}..${toRef}`);
+  return await runGitStream(root, gitArgs);
+}
+
 export async function cmdApply(args: ParsedArgs): Promise<number> {
-  const root = await mainWorktreeRoot(process.cwd());
-  const state = resolveRun(root, flagString(args, "run"));
-  if (state.status === "cleaned") throw new QaError("This run was cleaned up.");
-  const last = lastCompletedStep(state);
-  const to = parseIntFlag(args, "to") ?? last?.step;
-  if (to === undefined) throw new QaError("No completed checkpoint to apply.");
-  const commit = resolveStepCommit(state, to);
-  if (state.status === "applied" && !flagBool(args, "force")) {
+  const root = await repoRoot();
+  const queue = resolveQueue(root, flagString(args, "run"));
+  if (queue.status === "cleaned") throw new QaError("This run was cleaned up.");
+  const toJob = flagString(args, "to") ?? lastDoneJob(queue)?.name;
+  assert(toJob !== undefined, "No checkpointed job to apply.");
+  const targetJob = findJob(queue, toJob);
+  assert(targetJob.commit !== null, `Job "${targetJob.name}" has no commit`);
+  if (queue.status === "applied" && !flagBool(args, "force")) {
     throw new QaError("This run is already marked applied. Use --force to apply again.");
   }
 
   const branch = await currentBranch(root);
   const head = await headSha(root);
   if (!flagBool(args, "force")) {
+    if (queue.user_branch !== "HEAD") {
+      assert(
+        branch === queue.user_branch,
+        `Current branch is "${branch || "detached"}", expected "${queue.user_branch}". Pass --force to override.`,
+      );
+    }
     assert(
-      branch === state.user_branch,
-      `Current branch is "${branch || "detached"}", expected "${state.user_branch}". Pass --force to override.`,
-    );
-    assert(
-      head === state.user_head,
-      `HEAD moved since the run started (${shortSha(head)} vs ${shortSha(state.user_head)}). Pass --force or start a new run.`,
+      head === queue.user_head,
+      `HEAD moved since the run started (${shortSha(head)} vs ${shortSha(queue.user_head)}). Pass --force or start a new run.`,
     );
   }
 
-  const lock = acquireLock(root, state.run_id);
+  const lock = acquireLock(root, queue.run_id);
   try {
-    const patchRelative = `apply-${to}.patch`;
-    const patchPath = join(runDir(root, state.run_id), patchRelative);
-    const patchBytes = await writeDiff(root, state.base_commit, commit, patchPath);
+    const patchName = `apply-${toJob}.patch`;
+    const patchFile = join(runDir(root, queue.run_id), patchName);
+    const patchBytes = await writeDiff(root, queue.user_head, targetJob.commit, patchFile);
     if (patchBytes === 0) {
-      state.status = "applied";
-      state.apply = {
-        to_step: to,
-        applied_at: isoNow(),
-        patch: patchRelative,
-        files: 0,
-      };
-      saveState(root, state);
-      console.log("[qa] checkpoint has no diff from the base snapshot; marked applied.");
+      if (flagBool(args, "dry-run")) {
+        console.log("[qa] checkpoint has no diff; nothing to apply.");
+        return 0;
+      }
+      queue.status = "applied";
+      queue.apply = { to_job: toJob, applied_at: isoNow(), patch: patchName, files: 0 };
+      saveQueue(root, queue);
+      console.log("[qa] checkpoint has no diff; marked applied.");
       return 0;
     }
-    const files = await diffFiles(root, state.base_commit, commit);
-    await applyPatch(root, patchPath, { check: true });
+    const files = await diffFiles(root, queue.user_head, targetJob.commit);
+    await applyPatch(root, patchFile, { check: true });
     if (flagBool(args, "dry-run")) {
-      console.log(`[qa] patch checks clean: ${files.length} file(s), step ${to}`);
-      console.log(`[qa] dry run only. Nothing applied.`);
+      console.log(`[qa] patch checks clean: ${files.length} file(s), job ${toJob}`);
+      console.log("[qa] dry run only. Nothing applied.");
       return 0;
     }
-    await applyPatch(root, patchPath, { threeWay: flagBool(args, "3way") });
-    state.status = "applied";
-    state.apply = {
-      to_step: to,
-      applied_at: isoNow(),
-      patch: patchRelative,
-      files: files.length,
-    };
-    saveState(root, state);
-    console.log(`[qa] applied step ${to} (${files.length} file(s)) onto ${state.user_branch}.`);
-    console.log("[qa] changes are unstaged and uncommitted. Review and make the final commit yourself.");
-    const status = await git(["status", "--short"], root);
-    if (status.trim()) console.log(status.trimEnd());
-    console.log(`[qa] after committing: qa cleanup --run ${state.run_id}`);
+    await applyPatch(root, patchFile, { threeWay: flagBool(args, "3way") });
+    queue.status = "applied";
+    queue.apply = { to_job: toJob, applied_at: isoNow(), patch: patchName, files: files.length };
+    saveQueue(root, queue);
+    console.log(`[qa] applied ${files.length} file(s) onto ${queue.user_branch}.`);
+    console.log("[qa] changes are unstaged and uncommitted. Review and commit them yourself.");
     return 0;
   } finally {
     lock.release();
@@ -656,43 +481,22 @@ export async function cmdApply(args: ParsedArgs): Promise<number> {
 }
 
 export async function cmdCleanup(args: ParsedArgs): Promise<number> {
-  const root = await mainWorktreeRoot(process.cwd());
-  const state = resolveRun(root, flagString(args, "run"));
-  if (state.status !== "applied" && !flagBool(args, "force")) {
-    throw new QaError(
-      `Run is ${state.status}, not applied. Apply it first, or pass --force to discard the run.`,
-    );
+  const root = await repoRoot();
+  const queue = resolveQueue(root, flagString(args, "run"));
+  if (queue.status !== "applied" && !flagBool(args, "force")) {
+    throw new QaError(`Run is ${queue.status}, not applied. Apply it first, or pass --force to discard.`);
   }
 
-  const lock = acquireLock(root, state.run_id);
+  const lock = acquireLock(root, queue.run_id);
   try {
-    const worktrees = [
-      ...state.steps.map((step) => step.worktree).filter((path): path is string => Boolean(path)),
-      state.base_worktree,
-    ];
-    for (const relative of worktrees.reverse()) {
-      await worktreeRemove(root, absoluteFromRepo(root, relative));
-    }
-    await worktreePrune(root);
-
-    const branches = new Set([
-      state.base_branch,
-      ...state.steps.map((step) => step.branch).filter((branch): branch is string => Boolean(branch)),
-      ...(await listBranches(root, `qa/${state.run_id}`)),
-    ]);
-    for (const branch of branches) await branchDelete(root, branch);
-
+    await removeRunArtifacts(root, queue);
     if (flagBool(args, "keep-artifacts")) {
-      state.status = "cleaned";
-      for (const step of state.steps) {
-        step.worktree = null;
-        step.branch = null;
-      }
-      saveState(root, state);
-      console.log(`[qa] removed worktrees and branches; kept logs/state in ${runDir(root, state.run_id)}`);
+      queue.status = "cleaned";
+      saveQueue(root, queue);
+      console.log(`[qa] removed worktrees and branches; kept job-queue.json in ${runDir(root, queue.run_id)}`);
     } else {
-      purgeRun(root, state.run_id);
-      console.log(`[qa] removed worktrees, branches, and run artifacts for ${state.run_id}`);
+      purgeRun(root, queue.run_id);
+      console.log(`[qa] removed worktrees, branches, and run artifacts for ${queue.run_id}`);
     }
     return 0;
   } finally {
@@ -700,16 +504,11 @@ export async function cmdCleanup(args: ParsedArgs): Promise<number> {
   }
 }
 
-export async function cmdList(_args: ParsedArgs): Promise<number> {
-  let root: string | null = null;
-  try {
-    root = await mainWorktreeRoot(process.cwd());
-  } catch {
-    root = null;
-  }
+export async function cmdList(args: ParsedArgs): Promise<number> {
+  const root = await optionalRepoRoot();
   const config = loadConfig(root);
-  const summary = registrySummary(config);
-  if (flagBool(_args, "json")) {
+  const jobs = registrySummary(config);
+  if (flagBool(args, "json")) {
     console.log(
       JSON.stringify(
         {
@@ -717,7 +516,7 @@ export async function cmdList(_args: ParsedArgs): Promise<number> {
           target: config.targetPath,
           defaults: config.defaults,
           harnesses: Object.keys(config.harnesses),
-          jobs: summary,
+          jobs,
         },
         null,
         2,
@@ -727,136 +526,28 @@ export async function cmdList(_args: ParsedArgs): Promise<number> {
   }
   console.log(`Config: ${config.basePath}`);
   if (config.targetPath) console.log(`Target override: ${config.targetPath}`);
-  console.log(`Default harness: ${config.defaults.harness}`);
+  console.log(`Default qa harness: ${config.defaults.qa_harness}`);
+  console.log(`Default writer harness: ${config.defaults.writer_harness}`);
   console.log("");
-  for (const job of summary) {
-    const mode = job.mode ?? "?";
-    const status = job.status ?? "?";
-    console.log(`${job.index}. ${job.name.padEnd(20)} ${mode.padEnd(6)} ${status}`);
-    if (job.description) console.log(`   ${job.description}`);
+  for (const job of jobs) {
+    console.log(`${job.index}. ${job.name.padEnd(20)} ${job.description}`);
     if (job.error) console.log(`   error: ${job.error}`);
   }
   console.log("");
-  console.log('Order a run by index: qa run --jobs "2,1,4"');
+  console.log('Order a run by index: qa init --jobs "2,1,4" --max-rounds 3');
   return 0;
 }
 
-export async function cmdFindings(args: ParsedArgs): Promise<number> {
-  const root = await mainWorktreeRoot(process.cwd());
-  const runSpec = flagString(args, "run") ?? process.env.QA_RUN_ID;
-  const state = resolveRun(root, runSpec);
-  const sub = args.positionals[0];
-
-  if (sub === "add") {
-    const job = flagString(args, "job") ?? process.env.QA_JOB;
-    assert(job !== undefined, "findings add needs --job (or QA_JOB)");
-    const stepRaw = flagString(args, "step") ?? process.env.QA_STEP;
-    assert(stepRaw !== undefined, "findings add needs --step (or QA_STEP)");
-    if (!/^\d+$/.test(stepRaw)) throw new QaError("--step must be a number");
-    const attemptRaw = flagString(args, "attempt") ?? process.env.QA_ATTEMPT ?? "0";
-    if (!/^\d+$/.test(attemptRaw)) throw new QaError("--attempt must be a number");
-    const summary = flagString(args, "summary");
-    assert(summary !== undefined, "findings add needs --summary");
-    const line = parseIntFlag(args, "line");
-    const finding = addFinding(root, state.run_id, {
-      run: state.run_id,
-      job,
-      step: Number(stepRaw),
-      attempt: Number(attemptRaw),
-      severity: flagString(args, "severity") ?? "medium",
-      file: flagString(args, "file"),
-      line,
-      summary,
-      status: flagString(args, "status"),
-      note: flagString(args, "note"),
-    });
-    console.log(`${finding.id} logged.`);
-    return 0;
-  }
-
-  if (sub === "list") {
-    const findings = filterFindings(readFindings(root, state.run_id), {
-      status: flagString(args, "status"),
-      job: flagString(args, "job"),
-    });
-    if (flagBool(args, "json")) {
-      console.log(JSON.stringify(findings, null, 2));
-      return 0;
-    }
-    if (findings.length === 0) {
-      console.log("No findings.");
-      return 0;
-    }
-    for (const finding of findings) console.log(formatFinding(finding));
-    return 0;
-  }
-
-  if (sub === "set") {
-    const id = args.positionals[1];
-    assert(id !== undefined, "findings set needs a finding id");
-    const status = flagString(args, "status");
-    assert(status !== undefined, "findings set needs --status open|fixed|wontfix");
-    const finding = setFindingStatus(root, state.run_id, id, status, flagString(args, "note"));
-    console.log(formatFinding(finding));
-    return 0;
-  }
-
-  throw new QaError("Usage: qa findings add|list|set ...");
-}
-
-export async function cmdLearn(args: ParsedArgs): Promise<number> {
-  const root = await mainWorktreeRoot(process.cwd());
-  const runSpec = flagString(args, "run") ?? process.env.QA_RUN_ID;
-  const state = resolveRun(root, runSpec);
-  const sub = args.positionals[0];
-
-  if (sub === "add") {
-    const job = flagString(args, "job") ?? process.env.QA_JOB;
-    assert(job !== undefined, "learn add needs --job (or QA_JOB)");
-    const stepRaw = flagString(args, "step") ?? process.env.QA_STEP;
-    assert(stepRaw !== undefined, "learn add needs --step (or QA_STEP)");
-    if (!/^\d+$/.test(stepRaw)) throw new QaError("--step must be a number");
-    const attemptRaw = flagString(args, "attempt") ?? process.env.QA_ATTEMPT ?? "0";
-    if (!/^\d+$/.test(attemptRaw)) throw new QaError("--attempt must be a number");
-    const summary = flagString(args, "summary");
-    assert(summary !== undefined, "learn add needs --summary");
-    const learning = addLearning(root, state.run_id, {
-      run: state.run_id,
-      job,
-      step: Number(stepRaw),
-      attempt: Number(attemptRaw),
-      kind: flagString(args, "kind") ?? "gotcha",
-      summary,
-      details: flagString(args, "details"),
-    });
-    console.log(`${learning.id} logged.`);
-    return 0;
-  }
-
-  if (sub === "list") {
-    const learnings = readLearnings(root, state.run_id);
-    if (flagBool(args, "json")) {
-      console.log(JSON.stringify(learnings, null, 2));
-      return 0;
-    }
-    if (learnings.length === 0) {
-      console.log("No learnings.");
-      return 0;
-    }
-    for (const learning of learnings) console.log(formatLearning(learning));
-    return 0;
-  }
-
-  throw new QaError("Usage: qa learn add|list ...");
+async function execWhich(binary: string): Promise<boolean> {
+  const result = await exec("sh", ["-c", `command -v ${shellQuote(binary)}`], {
+    cwd: process.cwd(),
+    quiet: true,
+  });
+  return result.code === 0;
 }
 
 export async function cmdDoctor(args: ParsedArgs): Promise<number> {
-  let root: string | null = null;
-  try {
-    root = await mainWorktreeRoot(process.cwd());
-  } catch {
-    root = null;
-  }
+  const root = await optionalRepoRoot();
   const errors: string[] = [];
   const warnings: string[] = [];
   let config: QaConfig | null = null;
@@ -866,48 +557,42 @@ export async function cmdDoctor(args: ParsedArgs): Promise<number> {
     errors.push(describeError(error));
   }
 
+  const singleTurnHarnesses: string[] = [];
   if (config) {
     if (config.targetPath) warnings.push(`target override active: ${config.targetPath}`);
-    for (let i = 0; i < config.registry.length; i += 1) {
-      const name = config.registry[i];
-      if (!name) continue;
+    for (const [index, name] of config.registry.entries()) {
       try {
-        const manifest = loadManifest(name);
-        if (manifest.status === "draft") warnings.push(`${i + 1}. ${name} is draft`);
-        else resolvePlan(config, [i + 1]);
+        resolveJobByName(config, name);
       } catch (error) {
-        errors.push(`${i + 1}. ${name}: ${describeError(error)}`);
+        errors.push(`${index + 1}. ${name}: ${describeError(error)}`);
       }
     }
     for (const [name, harness] of Object.entries(config.harnesses)) {
-      const launch = harness.launch ?? [];
-      const binary = launch[0] ?? "";
-      if (binary.includes("{") || !binary) {
+      const binary = harness.launch[0] ?? "";
+      if (!binary || binary.includes("{")) {
         errors.push(`harness ${name}: bad launch command`);
         continue;
       }
-      if (binary.startsWith("/")) {
-        if (!existsSync(binary)) errors.push(`harness ${name}: missing ${binary}`);
-      } else {
-        const result = await execWhich(binary);
-        if (!result) errors.push(`harness ${name}: "${binary}" not on PATH`);
+      if (isAbsolute(binary)) {
+        if (!existsSync(binary)) warnings.push(`harness ${name}: missing ${binary}`);
+      } else if (!(await execWhich(binary))) {
+        warnings.push(`harness ${name}: "${binary}" not on PATH`);
       }
-      if (launch.join(" ").includes("{model}") && !harness.model) {
-        warnings.push(`harness ${name}: launch uses {model} but model is empty`);
-      }
+      if (harness.resume === undefined) singleTurnHarnesses.push(name);
+    }
+    if (singleTurnHarnesses.length > 0) {
+      warnings.push(`resume template not configured (cannot continue a session): ${singleTurnHarnesses.join(", ")}`);
     }
   }
 
-  if (!root) {
-    errors.push("not inside a Git repository");
-  } else {
+  if (root) {
     if (!(await hasCommits(root))) errors.push("repo has no commits");
     if (!(await currentBranch(root))) warnings.push("detached HEAD; runs need a branch");
     if (await hasUnmerged(root)) errors.push("unmerged files present");
     if (await isQaStateTracked(root)) errors.push(".qa/runs or .qa/lock is tracked");
-    if (await isDirty(root)) warnings.push("working tree is dirty; it will be snapshotted");
-    const lock = join(root, ".qa", "lock");
-    if (pathExists(lock)) warnings.push(`active lock file: ${lock}`);
+    if (await isDirty(root)) warnings.push("working tree is dirty; init requires a clean tree");
+  } else {
+    errors.push("not inside a Git repository");
   }
 
   if (flagBool(args, "json")) {
@@ -923,21 +608,8 @@ export async function cmdDoctor(args: ParsedArgs): Promise<number> {
   return errors.length === 0 ? 0 : 1;
 }
 
-async function execWhich(binary: string): Promise<boolean> {
-  const result = await exec("sh", ["-c", `command -v ${shellQuote(binary)}`], {
-    cwd: process.cwd(),
-    quiet: true,
-  });
-  return result.code === 0;
-}
-
 export async function cmdConfig(args: ParsedArgs): Promise<number> {
-  let root: string | null = null;
-  try {
-    root = await mainWorktreeRoot(process.cwd());
-  } catch {
-    root = null;
-  }
+  const root = await optionalRepoRoot();
   const config = loadConfig(root);
   if (flagBool(args, "json")) {
     console.log(JSON.stringify(config, null, 2));
@@ -946,29 +618,30 @@ export async function cmdConfig(args: ParsedArgs): Promise<number> {
   console.log(`qa home: ${toolRoot()}`);
   console.log(`base config: ${config.basePath}`);
   console.log(`target config: ${config.targetPath ?? "(none)"}`);
-  console.log(`default harness: ${config.defaults.harness}`);
+  console.log(`default qa harness: ${config.defaults.qa_harness}`);
+  console.log(`default writer harness: ${config.defaults.writer_harness}`);
   console.log(`jobs: ${config.registry.join(", ")}`);
   return 0;
 }
 
 export function cmdHelp(): number {
-  console.log(`qa — chained-worktree QA runner
+  console.log(`qa — critic/writer relay runner
 
 Usage:
   qa list [--json]
   qa doctor [--json]
-  qa run --jobs "2,1,4" [--dry-run] [--quiet]
+  qa init --jobs "2,1,4" --max-rounds 3 [--dry-run] [--allow-detached]
+  qa turn --job <name> --role qa|writer --message-file <file> [--session <id>] [--new] [--json]
+  qa session --job <name> --role qa|writer --session <id>
+  qa checkpoint --job <name>
   qa status [--run <id>] [--json]
-  qa diff [--run <id>] [--from <step>] [--to <step>] [--patch]
-  qa apply [--run <id>] [--to <step>] [--dry-run] [--force] [--3way]
-  qa resume [--run <id>]
+  qa diff [--run <id>] [--from <job|0>] [--to <job>] [--patch] [--quiet]
+  qa apply [--run <id>] [--to <job>] [--dry-run] [--force] [--3way]
   qa cleanup [--run <id>] [--force] [--keep-artifacts]
-  qa findings add|list|set ...
-  qa learn add|list ...
   qa config [--json]
 
-Runs live under .qa/runs/<run_id>/ in the target repo.
-Temporary branches: qa/<run_id>/0-base and qa/<run_id>/<step>-<job>.
+Only job-queue.json is persisted. Findings and learnings live in the orchestrator's memory.
+Temporary branches: qa/<run_id>/<job>.
 `);
   return 0;
 }

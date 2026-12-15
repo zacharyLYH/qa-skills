@@ -1,0 +1,359 @@
+{
+  "version": 1,
+  "defaults": {
+    "qa_harness": "opencode",
+    "writer_harness": "opencode-auto",
+    "timeout_minutes": 45
+  },
+  "harnesses": {
+    "opencode": {
+      "model": null,
+      "launch": [
+        "opencode",
+        "run",
+        "--format",
+        "json",
+        "{prompt}"
+      ],
+      "resume": [
+        "opencode",
+        "run",
+        "--format",
+        "json",
+        "--session",
+        "{session_id}",
+        "{prompt}"
+      ],
+      "session_id_regex": "\"sessionID\"\\s*:\\s*\"([^\"]+)\""
+    },
+    "opencode-auto": {
+      "model": null,
+      "launch": [
+        "opencode",
+        "run",
+        "--format",
+        "json",
+        "--auto",
+        "{prompt}"
+      ],
+      "resume": [
+        "opencode",
+        "run",
+        "--format",
+        "json",
+        "--session",
+        "{session_id}",
+        "--auto",
+        "{prompt}"
+      ],
+      "session_id_regex": "\"sessionID\"\\s*:\\s*\"([^\"]+)\""
+    },
+    "codex": {
+      "model": null,
+      "launch": [
+        "codex",
+        "exec",
+        "--json",
+        "--sandbox",
+        "read-only",
+        "{prompt}"
+      ],
+      "resume": [
+        "codex",
+        "exec",
+        "resume",
+        "--json",
+        "{session_id}",
+        "{prompt}"
+      ],
+      "session_id_regex": "\"thread_id\"\\s*:\\s*\"([^\"]+)\""
+    },
+    "codex-auto": {
+      "model": null,
+      "launch": [
+        "codex",
+        "exec",
+        "--json",
+        "--sandbox",
+        "workspace-write",
+        "{prompt}"
+      ],
+      "resume": [
+        "codex",
+        "exec",
+        "resume",
+        "--json",
+        "{session_id}",
+        "{prompt}"
+      ],
+      "session_id_regex": "\"thread_id\"\\s*:\\s*\"([^\"]+)\""
+    },
+    "claude": {
+      "model": null,
+      "launch": [
+        "claude",
+        "--print",
+        "--output-format",
+        "json",
+        "{prompt}"
+      ],
+      "resume": [
+        "claude",
+        "--print",
+        "--output-format",
+        "json",
+        "--resume",
+        "{session_id}",
+        "{prompt}"
+      ],
+      "session_id_regex": "\"session_id\"\\s*:\\s*\"([^\"]+)\""
+    },
+    "claude-auto": {
+      "model": null,
+      "launch": [
+        "claude",
+        "--print",
+        "--output-format",
+        "json",
+        "--dangerously-skip-permissions",
+        "{prompt}"
+      ],
+      "resume": [
+        "claude",
+        "--print",
+        "--output-format",
+        "json",
+        "--resume",
+        "{session_id}",
+        "--dangerously-skip-permissions",
+        "{prompt}"
+      ],
+      "session_id_regex": "\"session_id\"\\s*:\\s*\"([^\"]+)\""
+    },
+    "gemini": {
+      "model": null,
+      "launch": [
+        "gemini",
+        "-p",
+        "{prompt}"
+      ]
+    },
+    "gemini-auto": {
+      "model": null,
+      "launch": [
+        "gemini",
+        "-p",
+        "--approval-mode=yolo",
+        "{prompt}"
+      ]
+    },
+    "cursor": {
+      "model": null,
+      "launch": [
+        "cursor-agent",
+        "-p",
+        "{prompt}"
+      ]
+    },
+    "cursor-auto": {
+      "model": null,
+      "launch": [
+        "cursor-agent",
+        "-p",
+        "--force",
+        "{prompt}"
+      ]
+    },
+    "qwen": {
+      "model": null,
+      "launch": [
+        "qwen",
+        "-p",
+        "{prompt}"
+      ]
+    },
+    "qwen-auto": {
+      "model": null,
+      "launch": [
+        "qwen",
+        "-p",
+        "--approval-mode=yolo",
+        "{prompt}"
+      ]
+    },
+    "copilot": {
+      "model": null,
+      "launch": [
+        "copilot",
+        "--prompt",
+        "{prompt}"
+      ]
+    },
+    "copilot-auto": {
+      "model": null,
+      "launch": [
+        "copilot",
+        "--prompt",
+        "{prompt}",
+        "--allow-all"
+      ]
+    },
+    "goose": {
+      "model": null,
+      "launch": [
+        "goose",
+        "run",
+        "--no-session",
+        "-t",
+        "{prompt}"
+      ]
+    },
+    "amp": {
+      "model": null,
+      "launch": [
+        "amp",
+        "-x",
+        "{prompt}"
+      ]
+    },
+    "crush": {
+      "model": null,
+      "launch": [
+        "crush",
+        "run",
+        "{prompt}"
+      ]
+    },
+    "crush-auto": {
+      "model": null,
+      "launch": [
+        "crush",
+        "run",
+        "-y",
+        "{prompt}"
+      ]
+    },
+    "aider": {
+      "model": null,
+      "launch": [
+        "aider",
+        "--message",
+        "{prompt}",
+        "--no-auto-commits"
+      ]
+    },
+    "aider-auto": {
+      "model": null,
+      "launch": [
+        "aider",
+        "--message",
+        "{prompt}",
+        "--yes-always",
+        "--no-auto-commits"
+      ]
+    },
+    "droid": {
+      "model": null,
+      "launch": [
+        "droid",
+        "exec",
+        "{prompt}"
+      ]
+    },
+    "droid-auto": {
+      "model": null,
+      "launch": [
+        "droid",
+        "exec",
+        "--auto",
+        "medium",
+        "{prompt}"
+      ]
+    },
+    "kiro": {
+      "model": null,
+      "launch": [
+        "kiro-cli",
+        "chat",
+        "--no-interactive",
+        "{prompt}"
+      ]
+    },
+    "kiro-auto": {
+      "model": null,
+      "launch": [
+        "kiro-cli",
+        "chat",
+        "--no-interactive",
+        "--trust-all-tools",
+        "{prompt}"
+      ]
+    },
+    "cline": {
+      "model": null,
+      "launch": [
+        "cline",
+        "--json",
+        "-p",
+        "{prompt}"
+      ]
+    },
+    "cline-auto": {
+      "model": null,
+      "launch": [
+        "cline",
+        "-y",
+        "{prompt}"
+      ]
+    },
+    "kilo": {
+      "model": null,
+      "launch": [
+        "kilo",
+        "run",
+        "--format",
+        "json",
+        "{prompt}"
+      ],
+      "resume": [
+        "kilo",
+        "run",
+        "--format",
+        "json",
+        "--session",
+        "{session_id}",
+        "{prompt}"
+      ],
+      "session_id_regex": "\"sessionID\"\\s*:\\s*\"([^\"]+)\""
+    },
+    "kilo-auto": {
+      "model": null,
+      "launch": [
+        "kilo",
+        "run",
+        "--format",
+        "json",
+        "--auto",
+        "{prompt}"
+      ],
+      "resume": [
+        "kilo",
+        "run",
+        "--format",
+        "json",
+        "--session",
+        "{session_id}",
+        "--auto",
+        "{prompt}"
+      ],
+      "session_id_regex": "\"sessionID\"\\s*:\\s*\"([^\"]+)\""
+    }
+  },
+  "jobs": [
+    "bug-hunter",
+    "adversarial",
+    "smell-complexity",
+    "simplifier",
+    "outside-the-box"
+  ]
+}

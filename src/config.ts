@@ -1,22 +1,18 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parse as parseYaml } from "yaml";
 import type {
-  GateDef,
   HarnessDef,
   JobManifest,
-  JobMode,
   JobOverride,
-  JobReadiness,
   QaConfig,
-  ResolvedGate,
   ResolvedHarness,
+  ResolvedJob,
+  Role,
 } from "./types.ts";
 import { QaError, assert, realpathOrSelf } from "./util.ts";
 
-const MODES = new Set<string>(["audit", "fix"]);
-const READINESS = new Set<string>(["draft", "ready"]);
+type RawDict = Record<string, unknown>;
 
 export function toolRoot(): string {
   return realpathOrSelf(dirname(dirname(fileURLToPath(import.meta.url))));
@@ -27,18 +23,16 @@ export function qaHome(): string {
 }
 
 export function baseConfigPath(): string {
-  return realpathOrSelf(process.env.QA_CONFIG ?? join(qaHome(), "qa.yaml"));
+  return realpathOrSelf(process.env.QA_CONFIG ?? join(qaHome(), "qa.json"));
 }
 
 export function targetConfigPath(repoRoot: string): string {
-  return join(repoRoot, ".qa", "qa.yaml");
+  return join(repoRoot, ".qa", "qa.json");
 }
 
-type Dict = Record<string, unknown>;
-
-function asDict(value: unknown, label: string): Dict {
-  assert(value !== null && typeof value === "object" && !Array.isArray(value), `${label} must be a mapping`);
-  return value as Dict;
+function asDict(value: unknown, label: string): RawDict {
+  assert(value !== null && typeof value === "object" && !Array.isArray(value), `${label} must be an object`);
+  return value as RawDict;
 }
 
 function asString(value: unknown, label: string): string {
@@ -57,312 +51,201 @@ function asNumber(value: unknown, label: string): number {
   return value;
 }
 
-function asGate(value: unknown, label: string): GateDef {
-  const dict = asDict(value, label);
-  const gate: GateDef = {};
-  if (dict.commands !== undefined) gate.commands = asStringArray(dict.commands, `${label}.commands`);
-  if (dict.require_changes !== undefined) {
-    assert(typeof dict.require_changes === "boolean", `${label}.require_changes must be a boolean`);
-    gate.require_changes = dict.require_changes;
+function parseJson(text: string, label: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new QaError(`${label} is not valid JSON: ${detail}`);
   }
-  if (dict.require_findings !== undefined) {
-    assert(typeof dict.require_findings === "boolean", `${label}.require_findings must be a boolean`);
-    gate.require_findings = dict.require_findings;
-  }
-  return gate;
 }
 
-function asHarness(value: unknown, label: string, requireLaunch = true): HarnessDef {
-  const dict = asDict(value, label);
-  const harness: HarnessDef = {};
-  if (dict.launch !== undefined) {
-    harness.launch = asStringArray(dict.launch, `${label}.launch`);
-    assert((harness.launch?.length ?? 0) > 0, `${label}.launch must not be empty`);
-  } else {
-    assert(!requireLaunch, `${label}.launch is required`);
+function parseFile(path: string): RawDict {
+  if (!existsSync(path)) throw new QaError(`Config not found: ${path}`);
+  const parsed = parseJson(readFileSync(path, "utf8"), path);
+  return asDict(parsed, path);
+}
+
+function buildHarness(value: unknown, label: string): HarnessDef {
+  const raw = asDict(value, label);
+  const launch = asStringArray(raw.launch, `${label}.launch`);
+  assert(launch.length > 0, `${label}.launch must not be empty`);
+  assert(
+    launch.join(" ").includes("{prompt_file}") || launch.join(" ").includes("{prompt}"),
+    `${label}.launch must use {prompt_file} or {prompt}`,
+  );
+  const harness: HarnessDef = { launch };
+  if (raw.resume !== undefined) {
+    const resume = asStringArray(raw.resume, `${label}.resume`);
+    assert(resume.length > 0, `${label}.resume must not be empty`);
+    assert(resume.join(" ").includes("{session_id}"), `${label}.resume must use {session_id}`);
+    assert(
+      resume.join(" ").includes("{prompt_file}") || resume.join(" ").includes("{prompt}"),
+      `${label}.resume must use {prompt_file} or {prompt}`,
+    );
+    harness.resume = resume;
   }
-  if (dict.model !== undefined) {
-    harness.model = dict.model === null ? null : asString(dict.model, `${label}.model`);
+  if (raw.model !== undefined) {
+    harness.model = raw.model === null ? null : asString(raw.model, `${label}.model`);
   }
-  if (dict.timeout_minutes !== undefined) {
-    harness.timeout_minutes = asNumber(dict.timeout_minutes, `${label}.timeout_minutes`);
+  if (raw.timeout_minutes !== undefined) {
+    harness.timeout_minutes = asNumber(raw.timeout_minutes, `${label}.timeout_minutes`);
+  }
+  if (raw.session_id_regex !== undefined) {
+    harness.session_id_regex = asString(raw.session_id_regex, `${label}.session_id_regex`);
   }
   return harness;
 }
 
-function asOverride(value: unknown, label: string): JobOverride {
-  const dict = asDict(value, label);
+function buildOverride(value: unknown, label: string): JobOverride {
+  const raw = asDict(value, label);
   const override: JobOverride = {};
-  if (dict.harness !== undefined) override.harness = asString(dict.harness, `${label}.harness`);
-  if (dict.model !== undefined) {
-    override.model =
-      dict.model === null ? null : asString(dict.model, `${label}.model`);
+  if (raw.qa_harness !== undefined) override.qa_harness = asString(raw.qa_harness, `${label}.qa_harness`);
+  if (raw.writer_harness !== undefined) {
+    override.writer_harness = asString(raw.writer_harness, `${label}.writer_harness`);
   }
-  if (dict.setup !== undefined) override.setup = asStringArray(dict.setup, `${label}.setup`);
-  if (dict.gate !== undefined) override.gate = asGate(dict.gate, `${label}.gate`);
+  if (raw.model !== undefined) override.model = raw.model === null ? null : asString(raw.model, `${label}.model`);
+  if (raw.timeout_minutes !== undefined) {
+    override.timeout_minutes = asNumber(raw.timeout_minutes, `${label}.timeout_minutes`);
+  }
   return override;
 }
 
-function parseConfigFile(path: string): Dict {
-  if (!existsSync(path)) throw new QaError(`Config not found: ${path}`);
-  const text = readFileSync(path, "utf8");
-  const parsed = parseYaml(text);
-  assert(parsed !== null && parsed !== undefined, `Config is empty: ${path}`);
-  return asDict(parsed, path);
+function mergeRaw(base: RawDict, override: RawDict): RawDict {
+  const merged: RawDict = { ...base };
+  for (const key of ["defaults", "harnesses", "job_overrides"] as const) {
+    const baseSection = base[key] === undefined ? {} : asDict(base[key], key);
+    const overrideSection = override[key] === undefined ? {} : asDict(override[key], key);
+    merged[key] = { ...baseSection, ...overrideSection };
+  }
+  if (override.jobs !== undefined) merged.jobs = override.jobs;
+  if (override.version !== undefined) merged.version = override.version;
+  return merged;
 }
 
-function buildConfig(raw: Dict, basePath: string, targetPath: string | null): QaConfig {
+function buildConfig(raw: RawDict, basePath: string, targetPath: string | null): QaConfig {
   const version = raw.version === undefined ? 1 : asNumber(raw.version, "version");
-  assert(version === 1, `Unsupported qa.yaml version: ${version}`);
+  assert(version === 1, `Unsupported qa.json version: ${version}`);
 
-  const defaults = asDict(raw.defaults ?? {}, "defaults");
-  const harnessesRaw = asDict(raw.harnesses ?? {}, "harnesses");
+  const rawDefaults = raw.defaults === undefined ? {} : asDict(raw.defaults, "defaults");
+  const rawHarnesses = raw.harnesses === undefined ? {} : asDict(raw.harnesses, "harnesses");
   const harnesses: Record<string, HarnessDef> = {};
-  for (const [name, value] of Object.entries(harnessesRaw)) {
-    harnesses[name] = asHarness(value, `harnesses.${name}`);
+  for (const [name, value] of Object.entries(rawHarnesses)) {
+    harnesses[name] = buildHarness(value, `harnesses.${name}`);
   }
-  assert(Object.keys(harnesses).length > 0, "qa.yaml needs at least one harness");
+  assert(Object.keys(harnesses).length > 0, "qa.json needs at least one harness");
 
   const registry = asStringArray(raw.jobs, "jobs");
-  assert(registry.length > 0, "qa.yaml jobs registry is empty");
-  const seen = new Set<string>();
-  for (const name of registry) {
-    assert(!seen.has(name), `Job "${name}" appears twice in the registry`);
-    seen.add(name);
-  }
+  assert(registry.length > 0, "qa.json jobs registry is empty");
+  assert(new Set(registry).size === registry.length, "qa.json jobs registry has duplicates");
 
-  const overridesRaw = asDict(raw.job_overrides ?? {}, "job_overrides");
+  const rawOverrides = raw.job_overrides === undefined ? {} : asDict(raw.job_overrides, "job_overrides");
   const overrides: Record<string, JobOverride> = {};
-  for (const [name, value] of Object.entries(overridesRaw)) {
-    overrides[name] = asOverride(value, `job_overrides.${name}`);
+  for (const [name, value] of Object.entries(rawOverrides)) {
+    overrides[name] = buildOverride(value, `job_overrides.${name}`);
   }
 
-  const config: QaConfig = {
-    version,
-    defaults: {
-      harness: defaults.harness === undefined ? "opencode" : asString(defaults.harness, "defaults.harness"),
-      timeout_minutes:
-        defaults.timeout_minutes === undefined
-          ? 45
-          : asNumber(defaults.timeout_minutes, "defaults.timeout_minutes"),
-      setup: asStringArray(defaults.setup, "defaults.setup"),
-    },
-    harnesses,
-    registry,
-    overrides,
-    basePath,
-    targetPath,
+  const defaults = {
+    qa_harness:
+      rawDefaults.qa_harness === undefined ? "opencode" : asString(rawDefaults.qa_harness, "defaults.qa_harness"),
+    writer_harness:
+      rawDefaults.writer_harness === undefined
+        ? "opencode-auto"
+        : asString(rawDefaults.writer_harness, "defaults.writer_harness"),
+    timeout_minutes:
+      rawDefaults.timeout_minutes === undefined
+        ? 45
+        : asNumber(rawDefaults.timeout_minutes, "defaults.timeout_minutes"),
   };
+  assert(harnesses[defaults.qa_harness] !== undefined, `defaults.qa_harness "${defaults.qa_harness}" is not defined`);
   assert(
-    config.harnesses[config.defaults.harness] !== undefined,
-    `defaults.harness "${config.defaults.harness}" is not defined`,
+    harnesses[defaults.writer_harness] !== undefined,
+    `defaults.writer_harness "${defaults.writer_harness}" is not defined`,
   );
-  return config;
-}
 
-function mergeConfigs(base: QaConfig, targetRaw: Dict, targetPath: string): QaConfig {
-  const defaults = asDict(targetRaw.defaults ?? {}, `${targetPath}:defaults`);
-  const mergedDefaults = {
-    ...base.defaults,
-    ...(defaults.harness === undefined
-      ? {}
-      : { harness: asString(defaults.harness, `${targetPath}:defaults.harness`) }),
-    ...(defaults.timeout_minutes === undefined
-      ? {}
-      : {
-          timeout_minutes: asNumber(
-            defaults.timeout_minutes,
-            `${targetPath}:defaults.timeout_minutes`,
-          ),
-        }),
-    ...(defaults.setup === undefined
-      ? {}
-      : { setup: asStringArray(defaults.setup, `${targetPath}:defaults.setup`) }),
-  };
-
-  const harnesses: Record<string, HarnessDef> = { ...base.harnesses };
-  if (targetRaw.harnesses !== undefined) {
-    const targetHarnesses = asDict(targetRaw.harnesses, `${targetPath}:harnesses`);
-    for (const [name, value] of Object.entries(targetHarnesses)) {
-      const prior = base.harnesses[name];
-      const next = asHarness(value, `${targetPath}:harnesses.${name}`, prior === undefined);
-      harnesses[name] = prior ? { ...prior, ...next } : next;
-    }
-  }
-
-  const registry =
-    targetRaw.jobs === undefined
-      ? base.registry
-      : asStringArray(targetRaw.jobs, `${targetPath}:jobs`);
-  assert(registry.length > 0, `${targetPath}:jobs must not be empty`);
-  const registrySeen = new Set<string>();
-  for (const name of registry) {
-    assert(!registrySeen.has(name), `${targetPath}: job "${name}" appears twice`);
-    registrySeen.add(name);
-  }
-
-  const overrides: Record<string, JobOverride> = { ...base.overrides };
-  if (targetRaw.job_overrides !== undefined) {
-    const targetOverrides = asDict(targetRaw.job_overrides, `${targetPath}:job_overrides`);
-    for (const [name, value] of Object.entries(targetOverrides)) {
-      const next = asOverride(value, `${targetPath}:job_overrides.${name}`);
-      const prior = base.overrides[name];
-      overrides[name] = prior
-        ? {
-            ...prior,
-            ...next,
-            ...(next.gate
-              ? {
-                  gate: {
-                    commands: next.gate.commands ?? prior.gate?.commands ?? [],
-                    require_changes:
-                      next.gate.require_changes ?? prior.gate?.require_changes ?? false,
-                    require_findings:
-                      next.gate.require_findings ?? prior.gate?.require_findings ?? false,
-                  },
-                }
-              : {}),
-          }
-        : next;
-    }
-  }
-
-  const config: QaConfig = {
-    ...base,
-    defaults: mergedDefaults,
-    harnesses,
-    registry,
-    overrides,
-    targetPath,
-  };
-  assert(
-    config.harnesses[config.defaults.harness] !== undefined,
-    `defaults.harness "${config.defaults.harness}" is not defined`,
-  );
-  return config;
+  return { version, defaults, harnesses, registry, overrides, basePath, targetPath };
 }
 
 export function loadConfig(repoRoot: string | null): QaConfig {
   const basePath = baseConfigPath();
-  const base = buildConfig(parseConfigFile(basePath), basePath, null);
-  if (!repoRoot) return base;
-  const targetPath = targetConfigPath(repoRoot);
-  if (!existsSync(targetPath)) return base;
-  const target = parseConfigFile(targetPath);
-  return mergeConfigs(base, target, targetPath);
+  const base = parseFile(basePath);
+  const targetPath = repoRoot ? targetConfigPath(repoRoot) : null;
+  if (!targetPath || !existsSync(targetPath)) return buildConfig(base, basePath, null);
+  const merged = mergeRaw(base, parseFile(targetPath));
+  return buildConfig(merged, basePath, targetPath);
 }
 
-function parseFrontmatter(text: string, path: string): { meta: Dict; body: string } {
+function parseFrontmatter(text: string, path: string): { meta: RawDict; body: string } {
   const match = /^---\s*\r?\n([\s\S]*?)\r?\n---\s*(?:\r?\n|$)([\s\S]*)$/.exec(text);
-  if (!match) throw new QaError(`${path} needs YAML frontmatter`);
-  const meta = parseYaml(match[1] ?? "");
-  assert(meta !== null && typeof meta === "object" && !Array.isArray(meta), `${path} frontmatter invalid`);
-  return { meta: meta as Dict, body: (match[2] ?? "").trim() };
+  if (!match) throw new QaError(`${path} needs a JSON metadata block between --- markers`);
+  const meta = asDict(parseJson(match[1] ?? "", `${path} metadata`), `${path} metadata`);
+  return { meta, body: (match[2] ?? "").trim() };
 }
 
 export function loadManifest(jobName: string): JobManifest {
   const file = join(qaHome(), "jobs", jobName, "JOB.md");
   if (!existsSync(file)) throw new QaError(`Job "${jobName}" has no JOB.md at ${file}`);
-  const text = readFileSync(file, "utf8");
-  const { meta, body } = parseFrontmatter(text, file);
+  const { meta, body } = parseFrontmatter(readFileSync(file, "utf8"), file);
 
   const name = asString(meta.name ?? jobName, `${jobName}:name`);
-  assert(name === jobName, `${jobName}: frontmatter name must match folder (${name})`);
-  const mode = asString(meta.mode ?? "audit", `${jobName}:mode`);
-  assert(MODES.has(mode), `${jobName}: mode must be audit or fix`);
-  const status = asString(meta.status ?? "draft", `${jobName}:status`);
-  assert(READINESS.has(status), `${jobName}: status must be draft or ready`);
-
+  assert(name === jobName, `${jobName}: metadata name must match folder (${name})`);
+  assert(body.length > 0, `${jobName}: JOB.md needs a prompt body`);
   return {
     name,
     description: meta.description === undefined ? "" : asString(meta.description, `${jobName}:description`),
-    mode: mode as JobMode,
-    status: status as JobReadiness,
-    harness: meta.harness === undefined ? undefined : asString(meta.harness, `${jobName}:harness`),
+    qa_harness: meta.qa_harness === undefined ? undefined : asString(meta.qa_harness, `${jobName}:qa_harness`),
+    writer_harness:
+      meta.writer_harness === undefined ? undefined : asString(meta.writer_harness, `${jobName}:writer_harness`),
     model:
-      meta.model === undefined
-        ? undefined
-        : meta.model === null
-          ? null
-          : asString(meta.model, `${jobName}:model`),
-    setup: asStringArray(meta.setup, `${jobName}:setup`),
-    gate: asGate(meta.gate ?? {}, `${jobName}:gate`),
+      meta.model === undefined ? undefined : meta.model === null ? null : asString(meta.model, `${jobName}:model`),
     body,
     file,
   };
 }
 
-export interface PlannedStep {
-  step: number;
-  job: string;
-  description: string;
-  mode: JobMode;
-  harness: ResolvedHarness;
-  setup: string[];
-  gate: ResolvedGate;
-  definitionSource: string;
-  body: string;
+function roleHarnessName(
+  config: QaConfig,
+  manifest: JobManifest,
+  override: JobOverride | undefined,
+  role: Role,
+): string {
+  if (role === "qa") {
+    return override?.qa_harness ?? manifest.qa_harness ?? config.defaults.qa_harness;
+  }
+  return override?.writer_harness ?? manifest.writer_harness ?? config.defaults.writer_harness;
 }
 
-function resolveGate(manifest: JobManifest, override: JobOverride | undefined): ResolvedGate {
-  const gate = override?.gate
-    ? {
-        commands: override.gate.commands ?? manifest.gate.commands ?? [],
-        require_changes:
-          override.gate.require_changes ?? manifest.gate.require_changes ?? false,
-        require_findings:
-          override.gate.require_findings ?? manifest.gate.require_findings ?? false,
-      }
-    : {
-        commands: manifest.gate.commands ?? [],
-        require_changes: manifest.gate.require_changes ?? false,
-        require_findings: manifest.gate.require_findings ?? false,
-      };
-  return gate;
-}
-
-function resolveHarness(config: QaConfig, manifest: JobManifest, override: JobOverride | undefined): ResolvedHarness {
-  const name = override?.harness ?? manifest.harness ?? config.defaults.harness;
+function resolveHarness(
+  config: QaConfig,
+  manifest: JobManifest,
+  override: JobOverride | undefined,
+  role: Role,
+): ResolvedHarness {
+  const name = roleHarnessName(config, manifest, override, role);
   const harness = config.harnesses[name];
-  assert(harness !== undefined, `Job "${manifest.name}" uses unknown harness "${name}"`);
-  assert(
-    harness.launch !== undefined && harness.launch.length > 0,
-    `Harness "${name}" has no launch command`,
-  );
-  const model =
-    override?.model !== undefined
-      ? override.model
-      : manifest.model !== undefined
-        ? manifest.model
-        : (harness.model ?? null);
+  assert(harness !== undefined, `Job "${manifest.name}" uses unknown ${role} harness "${name}"`);
+  const model = override?.model ?? manifest.model ?? harness.model ?? null;
+  const templates = [harness.launch, harness.resume ?? []].map((argv) => argv.join(" "));
+  if (templates.some((template) => template.includes("{model}"))) {
+    assert(model !== null && model.length > 0, `Harness "${name}" uses {model} but no model is set`);
+  }
+  let sessionIdRegex: RegExp | null = null;
+  if (harness.session_id_regex) {
+    try {
+      sessionIdRegex = new RegExp(harness.session_id_regex);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new QaError(`Harness "${name}" has an invalid session_id_regex: ${detail}`);
+    }
+  }
   return {
     name,
     model,
     launch: [...harness.launch],
-    timeout_minutes: harness.timeout_minutes ?? config.defaults.timeout_minutes,
+    resume: harness.resume ? [...harness.resume] : null,
+    timeout_minutes: override?.timeout_minutes ?? harness.timeout_minutes ?? config.defaults.timeout_minutes,
+    session_id_regex: sessionIdRegex,
   };
-}
-
-function validatePlannedStep(step: PlannedStep): void {
-  assert(step.mode === "audit" || step.mode === "fix", `${step.job}: invalid mode`);
-  assert(
-    step.gate.commands.length > 0 || step.gate.require_changes || step.gate.require_findings,
-    `${step.job}: ready jobs need at least one exit gate (commands, require_changes, or require_findings)`,
-  );
-  for (const command of step.gate.commands) {
-    assert(command.trim().length > 0, `${step.job}: empty gate command`);
-  }
-  const launch = step.harness.launch.join(" ");
-  assert(
-    launch.includes("{prompt}") || launch.includes("{prompt_file}"),
-    `${step.job}: harness "${step.harness.name}" launch needs {prompt} or {prompt_file}`,
-  );
-  if (launch.includes("{model}")) {
-    assert(
-      step.harness.model !== null && step.harness.model.length > 0,
-      `${step.job}: harness "${step.harness.name}" needs a model (job, harness, or override)`,
-    );
-  }
 }
 
 export function parseJobOrder(spec: string, config: QaConfig): number[] {
@@ -370,80 +253,54 @@ export function parseJobOrder(spec: string, config: QaConfig): number[] {
     .split(/[,\s]+/)
     .map((chunk) => chunk.trim())
     .filter((chunk) => chunk.length > 0);
-  assert(chunks.length > 0, "No job indices given. Example: qa run --jobs \"2,1,4\"");
+  assert(chunks.length > 0, 'No job indices given. Example: qa init --jobs "2,1,4"');
   const indices: number[] = [];
   for (const chunk of chunks) {
     assert(/^\d+$/.test(chunk), `Job index "${chunk}" is not a number`);
     const index = Number(chunk);
-    assert(
-      index >= 1 && index <= config.registry.length,
-      `Job index ${index} is outside 1..${config.registry.length}`,
-    );
-    assert(!indices.includes(index), `Job index ${index} is repeated; v1 allows each job once per run`);
+    assert(index >= 1 && index <= config.registry.length, `Job index ${index} is outside 1..${config.registry.length}`);
+    assert(!indices.includes(index), `Job index ${index} is repeated; each job runs once per run`);
     indices.push(index);
   }
   return indices;
 }
 
-export function resolvePlan(config: QaConfig, indices: number[]): PlannedStep[] {
-  return indices.map((index, position) => {
+export function resolveJobs(config: QaConfig, indices: number[]): ResolvedJob[] {
+  return indices.map((index) => {
     const name = config.registry[index - 1];
     assert(name !== undefined, `Job index ${index} has no registry entry`);
     const manifest = loadManifest(name);
-    assert(
-      manifest.status === "ready",
-      `Job "${name}" is draft. Fill its JOB.md, set status: ready, then run again.`,
-    );
-    assert(manifest.body.length > 50, `Job "${name}" has no usable prompt body in JOB.md`);
     const override = config.overrides[name];
-    const setup = [
-      ...config.defaults.setup,
-      ...manifest.setup,
-      ...(override?.setup ?? []),
-    ].filter((command, i, all) => all.indexOf(command) === i);
-    const step: PlannedStep = {
-      step: position + 1,
-      job: name,
+    return {
+      name,
       description: manifest.description,
-      mode: manifest.mode,
-      harness: resolveHarness(config, manifest, override),
-      setup,
-      gate: resolveGate(manifest, override),
-      definitionSource: manifest.file,
       body: manifest.body,
+      definition: manifest.file,
+      qa_harness: resolveHarness(config, manifest, override, "qa"),
+      writer_harness: resolveHarness(config, manifest, override, "writer"),
     };
-    validatePlannedStep(step);
-    return step;
   });
+}
+
+export function resolveJobByName(config: QaConfig, name: string): ResolvedJob {
+  const index = config.registry.indexOf(name);
+  assert(index !== -1, `Job "${name}" is not in the qa.json jobs registry`);
+  return resolveJobs(config, [index + 1])[0] as ResolvedJob;
 }
 
 export function registrySummary(config: QaConfig): Array<{
   index: number;
   name: string;
-  mode: JobMode | null;
-  status: JobReadiness | null;
   description: string;
   error?: string;
 }> {
-  return config.registry.map((name, i) => {
+  return config.registry.map((name, position) => {
     try {
       const manifest = loadManifest(name);
-      return {
-        index: i + 1,
-        name,
-        mode: manifest.mode,
-        status: manifest.status,
-        description: manifest.description,
-      };
+      return { index: position + 1, name, description: manifest.description };
     } catch (error) {
-      return {
-        index: i + 1,
-        name,
-        mode: null,
-        status: null,
-        description: "",
-        error: error instanceof Error ? error.message : String(error),
-      };
+      const detail = error instanceof Error ? error.message : String(error);
+      return { index: position + 1, name, description: "", error: detail };
     }
   });
 }

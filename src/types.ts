@@ -1,48 +1,28 @@
-export type JobMode = "audit" | "fix";
-export type JobReadiness = "draft" | "ready";
+export type Role = "qa" | "writer";
+export type JobPhase = "pending" | "qa" | "writer" | "done";
 export type RunStatus = "running" | "halted" | "completed" | "applied" | "cleaned";
-export type StepStatus = "pending" | "running" | "completed" | "failed";
-export type FindingStatus = "open" | "fixed" | "wontfix";
-export type Severity = "critical" | "high" | "medium" | "low" | "nit";
-
-export interface GateDef {
-  commands?: string[];
-  require_changes?: boolean;
-  require_findings?: boolean;
-}
 
 export interface HarnessDef {
+  launch: string[];
+  resume?: string[];
   model?: string | null;
-  launch?: string[];
   timeout_minutes?: number;
-}
-
-export interface JobManifest {
-  name: string;
-  description: string;
-  mode: JobMode;
-  status: JobReadiness;
-  harness?: string;
-  model?: string | null;
-  setup: string[];
-  gate: GateDef;
-  body: string;
-  file: string;
+  session_id_regex?: string;
 }
 
 export interface JobOverride {
-  harness?: string;
+  qa_harness?: string;
+  writer_harness?: string;
   model?: string | null;
-  setup?: string[];
-  gate?: GateDef;
+  timeout_minutes?: number;
 }
 
 export interface QaConfig {
   version: number;
   defaults: {
-    harness: string;
+    qa_harness: string;
+    writer_harness: string;
     timeout_minutes: number;
-    setup: string[];
   };
   harnesses: Record<string, HarnessDef>;
   registry: string[];
@@ -51,70 +31,56 @@ export interface QaConfig {
   targetPath: string | null;
 }
 
-export interface ResolvedGate {
-  commands: string[];
-  require_changes: boolean;
-  require_findings: boolean;
+export interface JobManifest {
+  name: string;
+  description: string;
+  qa_harness?: string;
+  writer_harness?: string;
+  model?: string | null;
+  body: string;
+  file: string;
 }
 
 export interface ResolvedHarness {
   name: string;
   model: string | null;
   launch: string[];
+  resume: string[] | null;
   timeout_minutes: number;
+  session_id_regex: RegExp | null;
 }
 
-export interface StepState {
-  step: number;
-  job: string;
+export interface ResolvedJob {
+  name: string;
   description: string;
-  mode: JobMode;
-  harness: ResolvedHarness;
-  setup: string[];
-  gate: ResolvedGate;
-  definition: string;
   body: string;
-  status: StepStatus;
-  attempts: number;
-  branch: string | null;
-  worktree: string | null;
+  definition: string;
+  qa_harness: ResolvedHarness;
+  writer_harness: ResolvedHarness;
+}
+
+export interface JobEntry {
+  name: string;
+  description: string;
+  phase: JobPhase;
+  round: number;
+  qa_session_id: string | null;
+  writer_session_id: string | null;
+  branch: string;
+  worktree: string;
+  base_commit: string | null;
   commit: string | null;
-  log: string | null;
-  started_at?: string;
-  finished_at?: string;
-  failure?: string;
-  gate_result?: GateResult;
-}
-
-export interface CommandResult {
-  command: string;
-  exit_code: number;
-}
-
-export interface GateResult {
-  passed: boolean;
-  commands: CommandResult[];
-  changed_files: number;
-  findings: number;
-  require_changes: boolean;
-  require_findings: boolean;
-}
-
-export interface SnapshotInfo {
-  dirty: boolean;
-  tracked_files: number;
-  untracked_files: string[];
 }
 
 export interface ApplyInfo {
-  to_step: number;
+  to_job: string;
   applied_at: string;
   patch: string;
   files: number;
 }
 
-export interface RunState {
-  version: 1;
+export interface JobQueue {
+  version: 2;
   run_id: string;
   status: RunStatus;
   created_at: string;
@@ -123,40 +89,7 @@ export interface RunState {
   repo_name: string;
   user_branch: string;
   user_head: string;
-  base_branch: string;
-  base_commit: string;
-  base_worktree: string;
-  snapshot: SnapshotInfo;
-  steps: StepState[];
+  max_rounds: number;
+  jobs: JobEntry[];
   apply?: ApplyInfo;
-}
-
-export type LearningKind = "workflow" | "environment" | "test" | "gotcha";
-
-export interface Learning {
-  id: string;
-  run: string;
-  step: number;
-  job: string;
-  attempt: number;
-  kind: LearningKind;
-  summary: string;
-  details?: string;
-  created_at: string;
-}
-
-export interface Finding {
-  id: string;
-  run: string;
-  step: number;
-  job: string;
-  attempt: number;
-  severity: Severity;
-  file: string | null;
-  line: number | null;
-  summary: string;
-  status: FindingStatus;
-  created_at: string;
-  updated_at?: string;
-  note?: string;
 }

@@ -1,14 +1,19 @@
 # Skills
 
-`qa-runner/` is reserved for the conversational entrypoint. It is a scaffold, not a working skill.
+- [qa-runner](qa-runner/SKILL.md) — the orchestrator. Boots the engine, starts a run, loads each
+  job's Critic and Writer skills, relays them, checkpoints, applies, cleans. Holds findings and
+  learnings in context.
 
-When writing it, follow the contract in [../docs/workflow.md](../docs/workflow.md):
+The Critic and Writer skills are not global. They live with their job:
 
-- Onboard with `qa.yaml` / `JOB.md`, never with Git commands.
-- Read the menu from `qa list --json`.
-- Parse the user's order into indices.
-- Call `qa run`, `status`, `diff`, `apply`, `resume`, `cleanup`.
-- Stop at the single human apply gate. Never commit or push.
+- `jobs/<name>/critic/SKILL.md`
+- `jobs/<name>/writer/SKILL.md`
 
-Keep SKILL.md focused on the conversation and decision points. The engine already knows the
-mechanics; do not duplicate them.
+The orchestrator sends the job's lens (`jobs/<name>/JOB.md`) plus the relevant role skill to each
+worker. See [jobs/README.md](../jobs/README.md).
+
+The engine is fetched, not installed. See the bootstrap section in
+[qa-runner/SKILL.md](qa-runner/SKILL.md): clone or pull the repo and run `src/cli.ts` from the
+checkout. No symlinks, no global installs, no `npm install` (Node >= 22.18 is the only requirement).
+
+The skills carry the behavior; the engine only runs a turn and persists `job-queue.json`.

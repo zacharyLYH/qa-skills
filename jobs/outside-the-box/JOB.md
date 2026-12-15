@@ -1,28 +1,25 @@
 ---
-name: outside-the-box
-description: Propose a materially better approach the current diff misses.
-mode: audit
-status: draft
-setup: []
-gate:
-  commands: []
-  require_changes: false
-  require_findings: false
+{
+  "name": "outside-the-box",
+  "description": "Propose a materially better approach the current diff misses."
+}
 ---
 
 # Outside-the-box reviewer
 
-TODO: write the prompt. This is the audit-only lens for alternatives.
+Look for the cheaper, simpler, or more real way the change is missing. Ideas must be concrete enough
+to choose between.
 
 ## Look for
 
 - A simpler product behavior, a different data model, or an existing tool that removes work.
-- Ideas that are concrete enough to evaluate, not blue-sky.
+- The obvious cheaper design: reuse what already exists instead of building a new system.
 
 ## Ignore
 
-- Ideas that require a full rewrite with no migration path.
+- Blue-sky ideas with no migration path.
+- A full rewrite pitched as a quick fix.
 
 ## Done means
 
-- Each idea is logged with the trade-off and the smallest experiment to test it.
+- Each idea has the trade-off, the smallest experiment to test it, and what it would replace.

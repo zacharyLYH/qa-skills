@@ -1,113 +1,78 @@
-import { appendFileSync } from "node:fs";
-import { dirname } from "node:path";
-import type { RunState, StepState } from "./types.ts";
-import { ensureDir, exec, isoNow, QaError } from "./util.ts";
+import type { ResolvedHarness, Role } from "./types.ts";
+import { QaError, exec, readText } from "./util.ts";
 
-export interface ShellOutcome {
-  command: string;
-  code: number;
-  stdout: string;
+export interface TurnInput {
+  harness: ResolvedHarness;
+  promptFile: string;
+  worktree: string;
+  runId: string;
+  job: string;
+  role: Role;
+  sessionId: string | null;
+  timeoutMinutes: number;
+}
+
+export interface TurnResult {
+  exitCode: number;
+  reply: string;
   stderr: string;
   timedOut: boolean;
+  sessionId: string | null;
 }
 
-function logHeader(logPath: string, title: string): void {
-  ensureDir(dirname(logPath));
-  appendFileSync(
-    logPath,
-    `\n===== ${title} @ ${isoNow()} =====\n`,
-    "utf8",
-  );
+function substitute(template: string, values: Record<string, string>): string {
+  return template.replace(/\{([a-z_]+)\}/g, (match, key: string) => values[key] ?? match);
 }
 
-export async function runShell(
-  command: string,
-  cwd: string,
-  logPath: string,
-  env: NodeJS.ProcessEnv,
-  title: string,
-  timeoutMs = 30 * 60_000,
-): Promise<ShellOutcome> {
-  logHeader(logPath, title);
-  const result = await exec("sh", ["-c", command], {
-    cwd,
-    logPath,
-    env,
-    stream: true,
-    timeoutMs,
-  });
-  return {
-    command,
-    code: result.timedOut ? 124 : result.code,
-    stdout: result.stdout,
-    stderr: result.stderr,
-    timedOut: result.timedOut,
-  };
-}
-
-function substitute(token: string, values: Record<string, string>): string {
-  // Single pass so placeholders inside {prompt} or {prompt_file} are never re-expanded.
-  return token.replace(/\{([a-z_]+)\}/g, (match, key: string) => values[key] ?? match);
-}
-
-export function harnessArgv(
-  step: StepState,
-  promptFile: string,
-  prompt: string,
-  run: RunState,
-  qaBin: string,
-): string[] {
-  if (step.harness.launch.join(" ").includes("{model}") && !step.harness.model) {
-    throw new QaError(
-      `Harness "${step.harness.name}" needs a model. Set model in qa.yaml or JOB.md.`,
-    );
+function buildTurnArgv(input: TurnInput, values: Record<string, string>): string[] {
+  const template = input.sessionId ? input.harness.resume : input.harness.launch;
+  if (!template) {
+    throw new QaError(`Harness "${input.harness.name}" has no resume template; cannot continue a session`);
   }
-  const values: Record<string, string> = {
-    model: step.harness.model ?? "",
-    prompt_file: promptFile,
-    prompt,
-    workdir: step.worktree ?? "",
-    job: step.job,
-    step: String(step.step),
-    run_id: run.run_id,
-    qa: qaBin,
-  };
-  const argv = step.harness.launch.map((token) => substitute(token, values));
-  if (argv.length === 0 || !argv[0]) {
-    throw new QaError(`Harness "${step.harness.name}" has an empty launch command`);
-  }
+  const argv = template.map((token) => substitute(token, values));
+  if (!argv[0]) throw new QaError(`Harness "${input.harness.name}" has an empty launch command`);
   return argv;
 }
 
-export async function runHarness(
-  step: StepState,
-  promptFile: string,
-  prompt: string,
-  run: RunState,
-  qaBin: string,
-  logPath: string,
-): Promise<{ code: number; timedOut: boolean }> {
-  const argv = harnessArgv(step, promptFile, prompt, run, qaBin);
-  const command = argv[0];
-  if (!command) throw new QaError("Empty harness command");
-  const args = argv.slice(1);
-  const env: NodeJS.ProcessEnv = {
-    QA_RUN_ID: run.run_id,
-    QA_RUN_DIR: dirname(dirname(promptFile)),
-    QA_STEP: String(step.step),
-    QA_JOB: step.job,
-    QA_ATTEMPT: String(step.attempts),
-    QA_WORKTREE: step.worktree ?? "",
-    QA_QA_BIN: qaBin,
+function extractSessionId(harness: ResolvedHarness, stdout: string, stderr: string): string | null {
+  if (!harness.session_id_regex) return null;
+  const match = harness.session_id_regex.exec(stdout) ?? harness.session_id_regex.exec(stderr);
+  if (!match) return null;
+  return match[1] ?? match[0];
+}
+
+export async function runTurn(input: TurnInput): Promise<TurnResult> {
+  const values: Record<string, string> = {
+    model: input.harness.model ?? "",
+    prompt: readText(input.promptFile),
+    prompt_file: input.promptFile,
+    session_id: input.sessionId ?? "",
+    workdir: input.worktree,
+    job: input.job,
+    role: input.role,
+    run_id: input.runId,
   };
-  logHeader(logPath, `harness ${step.harness.name}`);
-  appendFileSync(logPath, `$ ${argv.map((part) => (part === prompt ? "<prompt>" : part)).join(" ")}\n`, "utf8");
-  const result = await exec(command, args, {
-    cwd: step.worktree ?? ".",
-    logPath,
-    env,
-    stream: true,
-    timeoutMs: step.harness.timeout_minutes * 60_000,
+  const argv = buildTurnArgv(input, values);
+  const command = argv[0];
+  if (!command) throw new QaError(`Harness "${input.harness.name}" has an empty command`);
+
+  const result = await exec(command, argv.slice(1), {
+    cwd: input.worktree,
+    quiet: true,
+    timeoutMs: input.timeoutMinutes * 60_000,
+    env: {
+      QA_RUN_ID: input.runId,
+      QA_JOB: input.job,
+      QA_ROLE: input.role,
+      QA_WORKTREE: input.worktree,
+    },
   });
-  return { code: result.timedOut ? 124 : result.code, timedOut: result.timedOut };
+
+  return {
+    exitCode: result.timedOut ? 124 : result.code,
+    reply: result.stdout,
+    stderr: result.stderr,
+    timedOut: result.timedOut,
+    sessionId: extractSessionId(input.harness, result.stdout, result.stderr),
+  };
 }

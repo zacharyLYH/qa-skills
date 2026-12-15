@@ -1,121 +1,86 @@
 # qa-skills
 
-Portable chained-worktree QA runner. UI-free, deterministic, one final human gate.
+A tiny relay runner for QA work. One orchestrator agent passes messages between a per-job Critic and
+Writer, one job at a time. The engine is dumb on purpose: one harness turn, `job-queue.json`,
+checkpoint, apply, clean. No logs, no findings files, no gates.
 
-Your feature branch is never touched during a run. The runner snapshots it onto a throwaway
-base branch, chains numbered worktrees (`wt-1-bug-hunter`, `wt-2-adversarial`, ...), runs one
-fresh headless agent per step, checks each exit gate, and halts on failure. You review the
-cumulative diff once, apply it uncommitted, then make the real commit yourself.
+## Shape
 
-**Status:** engine is implemented and smoke-tested. Job prompts are draft stubs; the
-conversational skill is not written yet. See [Adding a job](docs/adding-a-job.md).
+- `skills/qa-runner/SKILL.md` — the orchestrator.
+- `jobs/<name>/JOB.md` — metadata plus the lens.
+- `jobs/<name>/critic/SKILL.md` — the Critic skill for that job.
+- `jobs/<name>/writer/SKILL.md` — the Writer skill for that job.
+- `src/` — the engine; `tests/` — the e2e proof.
 
-## Quick start
+The orchestrator reads the job, sends the lens plus the Critic skill, relays the reply to the Writer
+with its skill, repeats. Findings and learnings live in the orchestrator's context; only the queue
+is persisted.
+
+## Harness verification
+
+One execution model: launch the first turn, resume every later turn. A harness is only usable for a
+relay once its launch command, resume command, and session-id regex are verified. Unverified
+harnesses stay in `qa.json`, and `qa doctor` lists the ones without a resume template.
+
+| Agent | Launch | Resume | Session id regex | Tested (launch / resume / id) |
+| --- | --- | --- | --- | --- |
+| opencode | `opencode run --format json {prompt}` | `opencode run --format json --session {session_id} {prompt}` | `"sessionID"\s*:\s*"([^"]+)"` | yes / flag / yes |
+| opencode-auto | `opencode run --format json --auto {prompt}` | `opencode run --format json --session {session_id} --auto {prompt}` | same | flag / flag / yes |
+| claude | `claude --print --output-format json {prompt}` | `claude --print --output-format json --resume {session_id} {prompt}` | `"session_id"\s*:\s*"([^"]+)"` | yes / flag / yes |
+| claude-auto | `claude --print --output-format json --dangerously-skip-permissions {prompt}` | `claude --print --output-format json --resume {session_id} --dangerously-skip-permissions {prompt}` | same | flag / flag / yes |
+| kilo | `kilo run --format json {prompt}` | `kilo run --format json --session {session_id} {prompt}` | `"sessionID"\s*:\s*"([^"]+)"` | yes / flag / yes |
+| kilo-auto | `kilo run --format json --auto {prompt}` | `kilo run --format json --session {session_id} --auto {prompt}` | same | flag / flag / yes |
+| codex | `codex exec --json --sandbox read-only {prompt}` | `codex exec resume --json {session_id} {prompt}` | `"thread_id"\s*:\s*"([^"]+)"` | yes / yes / yes |
+| codex-auto | `codex exec --json --sandbox workspace-write {prompt}` | `codex exec resume --json {session_id} {prompt}` | same | flag / yes / yes |
+| cline | `cline --json -p {prompt}` | `cline --json --id {session_id} {prompt}` | `"conversationId":"([^"]+)"` | yes / no / yes |
+
+Legend: `yes` = exercised; `flag` = the flag exists in help but the full call was not run; `no` =
+not verified.
+
+Notes:
+
+- `codex` is the only one whose resume was exercised end-to-end here. The others were confirmed from
+  their CLI help and JSON output; opencode/kilo hit a local endpoint/account issue, and claude was
+  not logged in, so the full resume call was not run.
+- The `-auto` variants share the agent's launch/resume; only the approval flag differs, and the variant itself was not exercised.
+- `cline` advertises `--id`, but it rejected a prompt with that flag in testing. Keep it launch-only
+  until that is resolved.
+- The other harnesses in `qa.json` are untested. Add a row only after verifying launch + resume +
+  session id. Do not guess a resume flag.
+
+## Bootstrap
+
+Zero runtime dependencies. Node >= 22.18 only. Do not install anything.
 
 ```sh
-./bin/qa list
-./bin/qa doctor
+WORK="${QA_SKILL_DIR:-${TMPDIR:-/tmp}/qa-skills}"
+if [ -d "$WORK/.git" ]; then
+  git -C "$WORK" pull --ff-only
+else
+  git clone --depth 1 https://github.com/zacharyLYH/qa-skills.git "$WORK"
+fi
+QA="$WORK/src/cli.ts"
 ```
 
-Write a job, mark it `status: ready`, then:
+Run engine commands with the target repo as the working directory:
+`(cd "$USER_REPO" && "$QA" list --json)`.
 
-```sh
-./bin/qa run --jobs "2,1,4"
-./bin/qa status
-./bin/qa diff --stat
-./bin/qa apply --dry-run
-./bin/qa apply
-# review, commit yourself, then:
-./bin/qa cleanup
-```
+## Add a job
 
-Order is the queue. Indices come from `qa list`. Each job runs once per run.
+Copy `jobs/_template` to `jobs/<name>`, then fill in:
 
-## Commands
+- `JOB.md` — name, description, and the lens.
+- `critic/SKILL.md` — the Critic behavior for this job.
+- `writer/SKILL.md` — the Writer behavior for this job.
 
-| Command | What it does |
-| --- | --- |
-| `qa list [--json]` | Numbered job menu, mode, draft/ready, default harness |
-| `qa doctor [--json]` | Config, jobs, harness binaries, Git state, drafts |
-| `qa run --jobs "2,1,4" [--dry-run]` | Snapshot, provision chained worktrees, run queue |
-| `qa status [--run <id>] [--json]` | Queue table, commits, logs, next action |
-| `qa diff [--from k] [--to k] [--patch]` | Cumulative or step diff |
-| `qa apply [--to k] [--dry-run] [--force] [--3way]` | Apply patch to real branch, uncommitted |
-| `qa resume [--run <id>]` | Reset failed worktree and continue |
-| `qa cleanup [--force] [--keep-artifacts]` | Remove worktrees, branches, run state |
-| `qa findings add\|list\|set` | Cross-job findings memory |
-| `qa learn add\|list` | Non-obvious workflow/environment/test gotchas |
-| `qa config [--json]` | Show resolved config paths and registry |
+Add the name to the `jobs` list in `qa.json`. The engine reads `JOB.md`; the orchestrator reads the
+two role skills.
 
-## What gets created
+## Design
 
-```text
-<target repo>/.qa/
-  .gitignore                 # ignores run artifacts, keeps qa.yaml visible
-  qa.yaml                    # optional per-repo overrides
-  runs/<run_id>/
-    state.json               # frozen plan, step status, refs, gate results
-    findings.jsonl           # findings shared across steps
-    learnings.jsonl          # non-obvious gotchas passed to later steps
-    snapshot.patch           # dirty working tree snapshot
-    definitions/<k>-<job>.md # frozen JOB.md copies
-    prompts/<k>-<job>.md
-    logs/<k>-<job>.log
-    wt-0-base/               # qa/<run_id>/0-base
-    wt-1-bug-hunter/         # qa/<run_id>/1-bug-hunter
-    wt-2-.../
-```
-
-All `qa/*` branches are local and temporary. Nothing is pushed.
-
-## Job contract
-
-Each `jobs/<name>/JOB.md` has YAML frontmatter:
-
-```yaml
----
-name: bug-hunter
-description: Find concrete bugs.
-mode: audit            # audit = findings only; fix = edit + findings
-status: draft          # draft jobs cannot run
-harness: opencode      # optional override
-model: provider/model  # optional override
-setup: []              # optional per-worktree setup, e.g. npm ci
-gate:
-  commands: ["npm test"]
-  require_changes: false
-  require_findings: false # set true only if the lens must produce output
----
-```
-
-A ready job needs at least one gate: a command, `require_changes`, or `require_findings`.
-The runner appends its own protocol, prior findings, and gate commands to the prompt.
-
-## Config
-
-- Tool config: `qa.yaml` + `jobs/` in this repo.
-- Target overrides: `<repo>/.qa/qa.yaml` (harnesses, defaults, registry order, per-job gate/setup).
-- Harness launch is an argv list with `{prompt}`, `{prompt_file}`, `{workdir}`, `{model}`,
-  `{job}`, `{step}`, `{run_id}`, `{qa}`.
-
-See [Configuration](docs/config.md).
-
-## Safety notes
-
-- Approval is opt-in per job: default harnesses do not auto-approve. Set `harness: opencode-auto`
-  or `harness: codex-auto` on jobs that need unattended edits. The throwaway worktree is the
-  isolation boundary, not the permission prompt. See [Sandboxing](docs/sandboxing.md).
-- Fresh worktrees do not inherit ignored files such as `node_modules`. Add `setup` commands
-  (for example `npm ci`) when the gate needs dependencies.
-- `apply` refuses if the branch or HEAD moved since the run started. Use `--force` only when you
-  know the snapshot still matches.
-- `cleanup` refuses until the run is applied unless you pass `--force`.
-
-## Docs
-
-- [Architecture](docs/architecture.md)
-- [Configuration](docs/config.md)
-- [Adding a job](docs/adding-a-job.md)
-- [Sandboxing](docs/sandboxing.md)
-- [Workflow and skill boundary](docs/workflow.md)
-- [PRD](PRD.md)
+- Only `.qa/runs/<run_id>/job-queue.json` is durable. Findings and learnings stay in the
+  orchestrator's context.
+- Job 1 branches from `HEAD`; each checkpoint creates the next job's worktree from the previous
+  commit. Branches are `qa/<run_id>/<job>`.
+- `qa apply` leaves the user's branch dirty and uncommitted. The human makes the final commit.
+- Engine changes need `npm run typecheck` and `npm test`.

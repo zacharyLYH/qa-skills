@@ -1,23 +1,23 @@
 #!/usr/bin/env node
 import {
   cmdApply,
+  cmdCheckpoint,
   cmdCleanup,
   cmdConfig,
   cmdDiff,
   cmdDoctor,
-  cmdFindings,
   cmdHelp,
-  cmdLearn,
+  cmdInit,
   cmdList,
-  cmdResume,
-  cmdRun,
+  cmdSessionSet,
   cmdStatus,
+  cmdTurn,
   cmdVersion,
 } from "./runner.ts";
 import { QaError, flagBool, parseArgv } from "./util.ts";
 
 async function main(): Promise<number> {
-  let args;
+  let args: ReturnType<typeof parseArgv>;
   try {
     args = parseArgv(process.argv.slice(2));
   } catch (error) {
@@ -37,10 +37,14 @@ async function main(): Promise<number> {
       return await cmdList(args);
     case "doctor":
       return await cmdDoctor(args);
-    case "run":
-      return await cmdRun(args);
-    case "resume":
-      return await cmdResume(args);
+    case "init":
+      return await cmdInit(args);
+    case "turn":
+      return await cmdTurn(args);
+    case "session":
+      return await cmdSessionSet(args);
+    case "checkpoint":
+      return await cmdCheckpoint(args);
     case "status":
       return await cmdStatus(args);
     case "diff":
@@ -49,10 +53,6 @@ async function main(): Promise<number> {
       return await cmdApply(args);
     case "cleanup":
       return await cmdCleanup(args);
-    case "findings":
-      return await cmdFindings(args);
-    case "learn":
-      return await cmdLearn(args);
     case "config":
       return await cmdConfig(args);
     default:
@@ -68,7 +68,6 @@ try {
     console.error(`qa: ${error.message}`);
   } else {
     console.error(error);
-    if (process.env.QA_DEBUG) console.error(error);
   }
   process.exitCode = 1;
 }
