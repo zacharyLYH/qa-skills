@@ -175,6 +175,6 @@ export async function commitAll(worktree: string, message: string): Promise<stri
 }
 
 export async function isQaStateTracked(cwd: string): Promise<boolean> {
-  const output = await git(["ls-files", "--", ".qa/runs", ".qa/lock"], cwd, true);
+  const output = await git(["ls-files", "--", ".qa/runs", ".qa/lock", ".qa/inflight.json"], cwd, true);
   return output.trim().length > 0;
 }

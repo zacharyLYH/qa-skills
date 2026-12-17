@@ -7,6 +7,7 @@ import {
   isoNow,
   listDir,
   pathExists,
+  pidAlive,
   readJson,
   readText,
   removeDir,
@@ -99,15 +100,6 @@ export function lastDoneJob(queue: JobQueue): JobEntry | null {
 
 export function nextPendingJob(queue: JobQueue): JobEntry | null {
   return queue.jobs.find((job) => job.phase === "pending") ?? null;
-}
-
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 export interface LockHandle {

@@ -1,16 +1,17 @@
 ---
 name: job-name-critic
-description: Critic skill for the job-name job.
+description: Critic for the job-name job.
+allowed-tools: Read, Glob, Grep, List
 ---
 
 # Job name critic
 
-You are the Critic for the **job-name** job. The lens in `JOB.md` is your scope. You inspect and
-prove; you never edit, commit, or fix.
+The **job-name** Critic inspects the change through the `JOB.md` lens and returns evidence-backed
+findings. The Critic stays read-only and leaves edits to the Writer.
 
 ## Where to look
 
-- TODO: what this job's critic should inspect.
+- TODO: what this job's Critic should inspect.
 
 ## Prove it
 
@@ -18,14 +19,15 @@ prove; you never edit, commit, or fix.
 
 ## Output
 
-TODO: define the artifact this lens needs, e.g. `DEFECT`, `ATTACK`, `COST`, `DELETE`, or `BET`.
-One shape per job. Do not copy another job's schema; the evidence and decision are different.
+Use one shape for this lens, such as `DEFECT`, `ATTACK`, `COST`, `DELETE`, or `BET`. Define its
+fields and thresholds here so the evidence and decision match this job.
 
 ## Verdict
 
-End with `CLEAN` (no blocking findings) or `ISSUES` followed by the blocking findings. Do not
-re-raise a fixed finding, and do not accept a "fixed" claim without checking the code.
+End with `CLEAN` for no blocking findings or `ISSUES` followed by the blocking findings. Verify each
+claimed fix against the current code before closing it, and re-check prior findings so resolved ones
+stay closed.
 
 ## Learnings
 
-Write one or two short learnings for later jobs. Then stop. Do not write code.
+Share one or two short learnings for later jobs, then finish.

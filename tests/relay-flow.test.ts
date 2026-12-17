@@ -2,63 +2,67 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { git, qa, qaJson, setupProject, write } from "./support.ts";
+import { git, qa, qaJson, setupProject } from "./support.ts";
 
-test("relay: qa then writer, resume, checkpoint, apply, cleanup", { timeout: 120_000 }, () => {
-  const { root, target, home } = setupProject();
-  const env = { QA_HOME: home };
+test("run: full queue auto-run, resume, checkpoint, apply, cleanup", { timeout: 120_000 }, () => {
+  const { target, home, logPath, stateDir } = setupProject();
+  const env = { QA_HOME: home, HARNESS_LOG: logPath, HARNESS_STATE: stateDir };
   const headBefore = git(target, "rev-parse", "HEAD").trim();
 
-  assert.equal(qa(["init", "--jobs", "1", "--max-rounds", "2"], target, env).code, 0);
+  const listed = qaJson<{ jobs: Array<{ name: string }> }>(["list", "--json"], target, env);
+  assert.deepEqual(
+    listed.jobs.map((job) => job.name),
+    ["lens", "second"],
+  );
 
+  const init = qa(["init", "--jobs", "1,2", "--max-rounds", "2"], target, env);
+  assert.equal(init.code, 0, init.stdout + init.stderr);
   const started = qaJson<{ jobs: Array<{ phase: string; round: number }> }>(["status", "--json"], target, env);
   assert.equal(started.jobs[0]?.phase, "qa");
   assert.equal(started.jobs[0]?.round, 1);
 
-  const qaMessage = join(root, "qa-1.md");
-  write(qaMessage, "round 1: find issues");
-  const firstQa = qaJson<{ ok: boolean; session_id: string; phase: string }>(
-    ["turn", "--job", "lens", "--role", "qa", "--message-file", qaMessage, "--json"],
-    target,
-    env,
-  );
-  assert.equal(firstQa.ok, true);
-  assert.equal(firstQa.session_id, "sess-qa-1");
-  assert.equal(firstQa.phase, "writer");
+  const run = qa(["run"], target, env);
+  assert.equal(run.code, 0, run.stdout + run.stderr);
+  assert.match(run.stdout, /checkpointed lens/);
+  assert.match(run.stdout, /checkpointed second/);
+  assert.match(run.stdout, /run complete/);
 
-  const writerMessage = join(root, "writer-1.md");
-  write(writerMessage, "fix the finding");
-  const firstWriter = qaJson<{ ok: boolean; session_id: string; phase: string; round: number }>(
-    ["turn", "--job", "lens", "--role", "writer", "--message-file", writerMessage, "--json"],
-    target,
-    env,
-  );
-  assert.equal(firstWriter.ok, true);
-  assert.equal(firstWriter.session_id, "sess-writer-1");
-  assert.equal(firstWriter.phase, "qa");
-  assert.equal(firstWriter.round, 2);
+  const status = qaJson<{
+    run_id: string;
+    status: string;
+    jobs: Array<{
+      name: string;
+      phase: string;
+      round: number;
+      qa_session_id: string | null;
+      writer_session_id: string | null;
+      commit: string | null;
+      worktree: string;
+    }>;
+  }>(["status", "--json"], target, env);
+  assert.equal(status.status, "completed");
+  for (const job of status.jobs) {
+    assert.equal(job.phase, "done");
+    assert.equal(job.round, 2);
+    assert.equal(job.qa_session_id, `sess-${job.name}-qa`);
+    assert.equal(job.writer_session_id, `sess-${job.name}-writer`);
+    assert.ok(job.commit);
+  }
+  const secondWorktree = status.jobs[1]?.worktree;
+  assert.ok(secondWorktree);
+  assert.equal(readFileSync(join(secondWorktree, "src.txt"), "utf8"), "writer-lens\nwriter-second\n");
 
-  const secondQa = qaJson<{ ok: boolean; session_id: string; reply: string; phase: string }>(
-    ["turn", "--job", "lens", "--role", "qa", "--message-file", qaMessage, "--json"],
-    target,
-    env,
-  );
-  assert.equal(secondQa.ok, true);
-  assert.equal(secondQa.session_id, "sess-qa-1");
-  assert.match(secondQa.reply, /session_input=sess-qa-1/);
-  assert.equal(secondQa.phase, "writer");
+  const log = readFileSync(logPath, "utf8");
+  assert.match(log, /=== role=qa job=lens session_input=none env=from-config/);
+  assert.match(log, /=== role=qa job=lens session_input=sess-lens-qa/);
+  assert.match(log, /=== role=writer job=lens session_input=none/);
+  assert.match(log, /REFERENCE-BODY marker/);
+  assert.match(log, /finding-lens/);
+  assert.match(log, /fixed lens/);
 
-  const status = qaJson<{ run_id: string; status: string; jobs: Array<{ worktree: string }> }>(
-    ["status", "--json"],
-    target,
-    env,
-  );
-  const worktree = status.jobs[0]?.worktree;
-  assert.ok(worktree);
-  assert.equal(readFileSync(join(worktree, "src.txt"), "utf8"), "writer-none\n");
-
-  assert.equal(qa(["checkpoint", "--job", "lens"], target, env).code, 0);
-  assert.equal(qaJson<{ status: string }>(["status", "--json"], target, env).status, "completed");
+  const inflight = qaJson<{ loop: null; agents: unknown[] }>(["inflight", "--json"], target, env);
+  assert.equal(inflight.loop, null);
+  assert.equal(inflight.agents.length, 0);
 
   const diff = qa(["diff"], target, env);
   assert.equal(diff.code, 0, diff.stderr);
@@ -67,7 +71,7 @@ test("relay: qa then writer, resume, checkpoint, apply, cleanup", { timeout: 120
   assert.equal(qa(["apply", "--dry-run"], target, env).code, 0);
   assert.equal(qa(["cleanup"], target, env).code, 1);
   assert.equal(qa(["apply"], target, env).code, 0);
-  assert.equal(readFileSync(join(target, "src.txt"), "utf8"), "writer-none\n");
+  assert.equal(readFileSync(join(target, "src.txt"), "utf8"), "writer-lens\nwriter-second\n");
   assert.equal(git(target, "rev-parse", "HEAD").trim(), headBefore);
 
   assert.equal(qa(["cleanup"], target, env).code, 0);
@@ -75,25 +79,20 @@ test("relay: qa then writer, resume, checkpoint, apply, cleanup", { timeout: 120
   assert.equal(qa(["status", "--json"], target, env).code, 1);
 });
 
-test("detached: allow-detached run can checkpoint and apply", { timeout: 120_000 }, () => {
-  const { root, target, home } = setupProject();
-  const env = { QA_HOME: home };
+test("detached: allow-detached run can auto-checkpoint and apply", { timeout: 120_000 }, () => {
+  const { target, home, logPath, stateDir } = setupProject();
+  const env = { QA_HOME: home, HARNESS_LOG: logPath, HARNESS_STATE: stateDir };
   git(target, "checkout", "-q", "--detach", "HEAD");
   const headBefore = git(target, "rev-parse", "HEAD").trim();
-  assert.equal(qa(["init", "--jobs", "1", "--max-rounds", "2", "--allow-detached"], target, env).code, 0);
+  assert.equal(qa(["init", "--jobs", "1", "--max-rounds", "1", "--allow-detached"], target, env).code, 0);
 
-  const qaMessage = join(root, "detached-qa.md");
-  write(qaMessage, "find issues");
-  assert.equal(qa(["turn", "--job", "lens", "--role", "qa", "--message-file", qaMessage], target, env).code, 0);
+  const run = qa(["run"], target, env);
+  assert.equal(run.code, 0, run.stdout + run.stderr);
+  assert.equal(qaJson<{ status: string }>(["status", "--json"], target, env).status, "completed");
 
-  const writerMessage = join(root, "detached-writer.md");
-  write(writerMessage, "fix them");
-  assert.equal(qa(["turn", "--job", "lens", "--role", "writer", "--message-file", writerMessage], target, env).code, 0);
-
-  assert.equal(qa(["checkpoint", "--job", "lens"], target, env).code, 0);
   const applied = qa(["apply"], target, env);
   assert.equal(applied.code, 0, applied.stdout + applied.stderr);
-  assert.equal(readFileSync(join(target, "src.txt"), "utf8"), "writer-none\n");
+  assert.equal(readFileSync(join(target, "src.txt"), "utf8"), "writer-lens\n");
   assert.equal(git(target, "rev-parse", "HEAD").trim(), headBefore);
   assert.equal(qa(["cleanup", "--force"], target, env).code, 0);
 });

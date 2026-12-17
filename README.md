@@ -1,36 +1,52 @@
 # qa-skills
 
-A tiny Critic/Writer relay runner. To bootstrap and run it, read
-[skills/qa-runner/SKILL.md](skills/qa-runner/SKILL.md).
+A small Critic/Writer QA runner for coding agents. `qa init` builds a queue of jobs, and `qa run`
+works through it front to back: each job runs a Critic → Writer loop in its own worktree until the
+Critic returns `CLEAN`, then checkpoints and starts the next job. `qa run` serves an in-memory live
+page on loopback for status and per-job kill. After review, `qa apply` writes the checkpoint to the
+user's branch uncommitted, and `qa cleanup` removes temporary worktrees and branches.
+
+For setup and operation, read [qa-frontman.md](qa-frontman.md).
+
+```mermaid
+flowchart LR
+  init["qa init"] --> run["qa run + live page"]
+  run --> critic["Critic"]
+  critic -- ISSUES --> writer["Writer"]
+  writer --> critic
+  critic -- CLEAN --> checkpoint["Checkpoint"]
+  checkpoint -- next job --> critic
+  checkpoint -- done --> diff["qa diff"]
+  diff --> apply["qa apply"]
+  apply --> cleanup["qa cleanup"]
+```
 
 ## Harness verification
 
-One model: launch the first turn, resume every later turn. A harness is usable for a relay only once
-its launch command, resume command, and session-id regex are verified.
+Workers return raw CLI text. The engine checks only the Critic's `CLEAN` or `ISSUES` verdict. A
+harness is ready for a multi-round relay once its launch command, resume command, and session-id
+capture are verified.
 
-| Agent | Launch | Resume | Session id regex | Tested (launch / resume / id) |
+| Agent | Launch | Resume | Session id source | Tested (launch / resume / id) |
 | --- | --- | --- | --- | --- |
-| opencode | `opencode run --format json {prompt}` | `opencode run --format json --session {session_id} {prompt}` | `"sessionID"\s*:\s*"([^"]+)"` | yes / flag / yes |
-| opencode-auto | `opencode run --format json --auto {prompt}` | `opencode run --format json --session {session_id} --auto {prompt}` | same | flag / flag / yes |
-| claude | `claude --print --output-format json {prompt}` | `claude --print --output-format json --resume {session_id} {prompt}` | `"session_id"\s*:\s*"([^"]+)"` | yes / flag / yes |
-| claude-auto | `claude --print --output-format json --dangerously-skip-permissions {prompt}` | `claude --print --output-format json --resume {session_id} --dangerously-skip-permissions {prompt}` | same | flag / flag / yes |
-| kilo | `kilo run --format json {prompt}` | `kilo run --format json --session {session_id} {prompt}` | `"sessionID"\s*:\s*"([^"]+)"` | yes / flag / yes |
-| kilo-auto | `kilo run --format json --auto {prompt}` | `kilo run --format json --session {session_id} --auto {prompt}` | same | flag / flag / yes |
-| codex | `codex exec --json --sandbox read-only {prompt}` | `codex exec resume --json {session_id} {prompt}` | `"thread_id"\s*:\s*"([^"]+)"` | yes / yes / yes |
-| codex-auto | `codex exec --json --sandbox workspace-write {prompt}` | `codex exec resume --json {session_id} {prompt}` | same | flag / yes / yes |
-| cline | `cline --json -p {prompt}` | `cline --json --id {session_id} {prompt}` | `"conversationId":"([^"]+)"` | yes / no / yes |
+| opencode | `opencode run {prompt}` | `opencode run --session {session_id} {prompt}` | not printed in default text | yes / flag / no |
+| opencode-auto | `opencode run --auto {prompt}` | `opencode run --session {session_id} --auto {prompt}` | not printed in default text | flag / flag / no |
+| claude | `claude --print {prompt}` | `claude --print --resume {session_id} {prompt}` | not printed in text output | yes / flag / no |
+| claude-auto | `claude --print --dangerously-skip-permissions {prompt}` | `claude --print --resume {session_id} --dangerously-skip-permissions {prompt}` | not printed in text output | flag / flag / no |
+| kilo | `kilo run {prompt}` | `kilo run --session {session_id} {prompt}` | not printed in default text | yes / flag / no |
+| kilo-auto | `kilo run --auto {prompt}` | `kilo run --session {session_id} --auto {prompt}` | not printed in default text | flag / flag / no |
+| codex | `codex exec --sandbox read-only {prompt}` | `codex exec resume {session_id} {prompt}` | `session id:\s*([0-9a-f-]+)` | yes / yes / yes |
+| codex-auto | `codex exec --sandbox workspace-write {prompt}` | `codex exec resume {session_id} {prompt}` | same | flag / yes / yes |
+| cline | `cline -p {prompt}` | unverified | unverified | no / no / no |
 
-Legend: `yes` = exercised; `flag` = the flag exists in help but the full call was not run; `no` =
-not verified.
+Legend: `yes` = exercised; `flag` = flag exists in help but the full call was not run; `no` = not
+verified.
 
-Notes:
-
-- `codex` is the only one whose resume was exercised end-to-end here. The others were confirmed from
-  their CLI help and JSON output; opencode/kilo hit a local endpoint/account issue, and claude was
-  not logged in, so the full resume call was not run.
-- The `-auto` variants share the agent's launch/resume; only the approval flag differs, and the
+- Codex prints its session id in text output, so its relay can resume. opencode, kilo, and claude
+  need a matching `session_id_regex` when your CLI version prints one; otherwise a later turn halts
+  with a missing-session error.
+- The `-auto` variants share the agent's launch and resume; only the approval flag differs, and the
   variant itself was not exercised.
-- `cline` advertises `--id`, but it rejected a prompt with that flag in testing. Keep it launch-only
-  until that is resolved.
-- The other harnesses in `qa.json` are untested. Add a row only after verifying launch + resume +
-  session id. Do not guess a resume flag.
+- `cline` advertises `--id`, but rejected a prompt with that flag; keep it launch-only for now.
+- Harnesses omitted from the table are untested. Add a row after verifying launch, resume, and
+  session id.

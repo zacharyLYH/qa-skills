@@ -1,7 +1,9 @@
-import { existsSync } from "node:fs";
-import { basename, isAbsolute, join, resolve as resolvePath } from "node:path";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, isAbsolute, join } from "node:path";
 import {
   baseConfigPath,
+  listJobNames,
   loadConfig,
   parseJobOrder,
   registrySummary,
@@ -31,6 +33,18 @@ import {
 } from "./git.ts";
 import { runTurn } from "./harness.ts";
 import {
+  addInflightAgent,
+  loadInflight,
+  pruneInflight,
+  removeInflightAgent,
+  saveInflight,
+  setInflightLoop,
+  terminateInflight,
+  updateInflightAgent,
+} from "./inflight.ts";
+import { startLivePage, type LiveKillResult, type LivePage } from "./live.ts";
+import { firstTurnPrompt, followupPrompt, malformedVerdictPrompt } from "./prompts.ts";
+import {
   acquireLock,
   ensureQaScaffold,
   ensureRunDir,
@@ -42,7 +56,16 @@ import {
   runDir,
   saveQueue,
 } from "./queue.ts";
-import type { JobEntry, JobQueue, QaConfig, ResolvedJob, Role } from "./types.ts";
+import type {
+  InflightAgent,
+  InflightLoop,
+  JobEntry,
+  JobQueue,
+  QaConfig,
+  ResolvedHarness,
+  ResolvedJob,
+  Role,
+} from "./types.ts";
 import {
   QaError,
   assert,
@@ -52,10 +75,12 @@ import {
   flagString,
   isoNow,
   makeRunId,
-  pathExists,
+  pidAlive,
   readJson,
   shellQuote,
   shortSha,
+  signalProcessGroup,
+  removeDir,
   type ParsedArgs,
 } from "./util.ts";
 
@@ -78,6 +103,33 @@ async function optionalRepoRoot(): Promise<string | null> {
   }
 }
 
+function parseVerdict(reply: string): "clean" | "issues" | "malformed" {
+  const lines = reply.split(/\r?\n/);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = (lines[index] ?? "").trim();
+    const match = /^[`*_]*(CLEAN|ISSUES)[`*_]*$/.exec(line);
+    if (match?.[1] === "CLEAN") return "clean";
+    if (match?.[1] === "ISSUES") return "issues";
+  }
+  return "malformed";
+}
+
+function writePromptFile(prompt: string): { file: string; cleanup: () => void } {
+  const dir = mkdtempSync(join(tmpdir(), "qa-prompt-"));
+  const file = join(dir, "prompt.md");
+  writeFileSync(file, prompt, "utf8");
+  return {
+    file,
+    cleanup: () => {
+      try {
+        removeDir(dir);
+      } catch {
+        return;
+      }
+    },
+  };
+}
+
 async function createJobWorktree(
   root: string,
   queue: JobQueue,
@@ -88,6 +140,11 @@ async function createJobWorktree(
   await branchDelete(root, job.branch);
   await worktreeAdd(root, job.worktree, job.branch, baseCommit);
   job.base_commit = baseCommit;
+  job.phase = "qa";
+  job.round = 1;
+  job.qa_session_id = null;
+  job.writer_session_id = null;
+  job.commit = null;
   saveQueue(root, queue);
 }
 
@@ -114,8 +171,11 @@ function printPlan(config: QaConfig, jobs: ResolvedJob[], maxRounds: number): vo
   console.log("Plan:");
   for (const [position, job] of jobs.entries()) {
     console.log(`  ${position + 1}. ${job.name}  ${job.description}`);
-    console.log(`     qa:     ${job.qa_harness.name}`);
+    console.log(`     critic: ${job.qa_harness.name}`);
     console.log(`     writer: ${job.writer_harness.name}`);
+    if (job.references.length > 0) {
+      console.log(`     skills: ${job.references.map((reference) => reference.name).join(", ")}`);
+    }
   }
 }
 
@@ -130,7 +190,7 @@ export async function cmdInit(args: ParsedArgs): Promise<number> {
   const maxRounds = parseIntFlag(args, "max-rounds");
   assert(maxRounds !== undefined && maxRounds >= 1, "--max-rounds is required and must be at least 1");
 
-  const plannedJobs = resolveJobs(config, parseJobOrder(jobSpec, config));
+  const plannedJobs = resolveJobs(config, parseJobOrder(jobSpec));
   if (flagBool(args, "dry-run")) {
     printPlan(config, plannedJobs, maxRounds);
     console.log("\nDry run only. Nothing created.");
@@ -145,7 +205,7 @@ export async function cmdInit(args: ParsedArgs): Promise<number> {
   if (await hasUnmerged(root)) throw new QaError("Resolve unmerged files before starting a run.");
   if (await isDirty(root)) throw new QaError("Working tree is dirty. Commit or stash first; runs start from a clean HEAD.");
   if (await isQaStateTracked(root)) {
-    throw new QaError("QA state is tracked in Git. Untrack .qa/runs and .qa/lock before running.");
+    throw new QaError("QA state is tracked in Git. Untrack .qa/runs, .qa/lock, and .qa/inflight.json before running.");
   }
 
   ensureQaScaffold(root);
@@ -166,10 +226,10 @@ export async function cmdInit(args: ParsedArgs): Promise<number> {
       user_branch: branch || "HEAD",
       user_head: userHead,
       max_rounds: maxRounds,
-      jobs: plannedJobs.map((job, position) => ({
+      jobs: plannedJobs.map((job) => ({
         name: job.name,
         description: job.description,
-        phase: position === 0 ? "qa" : "pending",
+        phase: "pending",
         round: 1,
         qa_session_id: null,
         writer_session_id: null,
@@ -187,7 +247,7 @@ export async function cmdInit(args: ParsedArgs): Promise<number> {
     console.log(`[qa] run ${runId} on ${queue.repo_name} (${queue.user_branch})`);
     console.log(`[qa] ${queue.jobs.length} job(s), max ${maxRounds} round(s) each`);
     for (const job of queue.jobs) console.log(`   ${job.name}: ${job.phase}  ${job.worktree}`);
-    console.log(`\n[qa] first turn: qa turn --job ${firstJob.name} --role qa --message-file <file>`);
+    console.log(`\n[qa] start the queue: qa run --run ${runId}`);
     return 0;
   } catch (error) {
     if (queue) {
@@ -203,136 +263,119 @@ export async function cmdInit(args: ParsedArgs): Promise<number> {
   }
 }
 
-function resolvePromptFile(args: ParsedArgs): string {
-  const messageFile = flagString(args, "message-file");
-  assert(messageFile !== undefined, "--message-file is required");
-  const promptFile = isAbsolute(messageFile) ? messageFile : resolvePath(process.cwd(), messageFile);
-  assert(pathExists(promptFile), `Message file not found: ${promptFile}`);
-  return promptFile;
+function firstIncompleteJob(queue: JobQueue): JobEntry | null {
+  return queue.jobs.find((job) => job.phase !== "done") ?? null;
 }
 
-function parseRole(args: ParsedArgs): Role {
-  const role = flagString(args, "role");
-  assert(role === "qa" || role === "writer", '--role must be "qa" or "writer"');
-  return role;
+function haltRun(root: string, queue: JobQueue, reason: string): false {
+  queue.status = "halted";
+  queue.halt_reason = reason;
+  saveQueue(root, queue);
+  console.error(`[qa] halted: ${reason}`);
+  return false;
 }
 
-export async function cmdTurn(args: ParsedArgs): Promise<number> {
-  const root = await repoRoot();
-  const queue = resolveQueue(root, flagString(args, "run"));
-  if (queue.status === "applied" || queue.status === "cleaned") {
-    throw new QaError(`Run ${queue.run_id} is ${queue.status}; start a new run instead.`);
-  }
-  const jobName = flagString(args, "job");
-  assert(jobName !== undefined, "--job is required");
-  const role = parseRole(args);
-  const promptFile = resolvePromptFile(args);
-
-  const job = findJob(queue, jobName);
-  if (job.phase === "pending") throw new QaError(`Job "${job.name}" is pending; checkpoint the previous job first.`);
-  if (job.phase === "done") throw new QaError(`Job "${job.name}" is done; start the next job.`);
-  assert(job.phase === role, `Job "${job.name}" is in ${job.phase}; expected the ${job.phase} turn.`);
-
-  const config = loadConfig(root);
-  const planned = resolveJobByName(config, job.name);
-  const harness = role === "qa" ? planned.qa_harness : planned.writer_harness;
+async function invokeWorker(
+  root: string,
+  queue: JobQueue,
+  job: JobEntry,
+  harness: ResolvedHarness,
+  role: Role,
+  prompt: string,
+  resume: boolean,
+  live: LivePage | null,
+): Promise<{ ok: boolean; reply: string; stderr: string; sessionId: string | null; exitCode: number; timedOut: boolean }> {
   const storedSession = role === "qa" ? job.qa_session_id : job.writer_session_id;
-  const forceNew = flagBool(args, "new");
-  const requestedSession = forceNew ? null : (flagString(args, "session") ?? storedSession);
-  if (!requestedSession && !forceNew && job.round > 1) {
-    if (harness.resume === null) {
+  if (resume) {
+    if (!storedSession) {
+      const hint = harness.session_id_regex
+        ? `${harness.name} did not print a session id matching session_id_regex`
+        : `Add ${harness.name}.session_id_regex`;
+      throw new QaError(`No ${role} session id for "${job.name}" round ${job.round}. ${hint}.`);
+    }
+    if (!harness.resume) {
       throw new QaError(
-        `Harness "${harness.name}" has no resume template; every turn after the first must resume. Add one or use --new.`,
+        `Harness "${harness.name}" has no resume template; every turn after the first must resume.`,
       );
     }
-    throw new QaError(
-      `No ${role} session id for "${job.name}" round ${job.round}. Save it with qa session or add ${harness.name}.session_id_regex.`,
-    );
   }
-
-  const result = await runTurn({
-    harness,
-    promptFile,
-    worktree: job.worktree,
-    runId: queue.run_id,
-    job: job.name,
-    role,
-    sessionId: requestedSession,
-    timeoutMinutes: harness.timeout_minutes,
-  });
-
-  const effectiveSession = result.sessionId ?? requestedSession;
-  if (role === "qa") job.qa_session_id = effectiveSession;
-  else job.writer_session_id = effectiveSession;
-
-  const workerOk = result.exitCode === 0 && !result.timedOut;
-  if (workerOk) {
-    if (queue.status === "halted") queue.status = "running";
-    if (role === "qa") {
-      job.phase = "writer";
-    } else {
-      job.phase = "qa";
-      job.round += 1;
-    }
-  } else {
-    queue.status = "halted";
-  }
-  saveQueue(root, queue);
-
-  if (flagBool(args, "json")) {
-    console.log(
-      JSON.stringify(
-        {
-          ok: workerOk,
-          job: job.name,
-          role,
-          round: job.round,
-          phase: job.phase,
-          session_id: effectiveSession,
-          exit_code: result.exitCode,
-          timed_out: result.timedOut,
-          reply: result.reply,
-          stderr: result.stderr,
+  const sessionId = resume ? storedSession : null;
+  const promptFile = writePromptFile(prompt);
+  let pid = 0;
+  try {
+    const result = await runTurn(
+      {
+        harness,
+        promptFile: promptFile.file,
+        worktree: job.worktree,
+        runId: queue.run_id,
+        job: job.name,
+        role,
+        sessionId,
+        timeoutMinutes: harness.timeout_minutes,
+      },
+      {
+        onSpawn: ({ pid: childPid, pgid }) => {
+          pid = childPid;
+          addInflightAgent(root, {
+            pid: childPid,
+            pgid,
+            loop_pid: process.pid,
+            run_id: queue.run_id,
+            job: job.name,
+            role,
+            harness: harness.name,
+            session_id: sessionId,
+            worktree: job.worktree,
+            started_at: isoNow(),
+          });
+          live?.publish({
+            job: job.name,
+            role,
+            kind: "spawn",
+            text: `${harness.name} pid ${childPid}`,
+          });
         },
-        null,
-        2,
-      ),
+        onSession: (found) => {
+          if (pid > 0) updateInflightAgent(root, pid, { session_id: found });
+          live?.publish({ job: job.name, role, kind: "session", text: found });
+        },
+        onOutput: (stream, text) => {
+          live?.publish({ job: job.name, role, kind: stream, text });
+        },
+      },
     );
-  } else {
-    process.stdout.write(result.reply);
-    if (result.stderr) process.stderr.write(result.stderr);
-    if (!workerOk) console.error(`[qa] ${role} exited ${result.exitCode}${result.timedOut ? " (timeout)" : ""}`);
+    const effectiveSession = result.sessionId ?? storedSession;
+    if (role === "qa") job.qa_session_id = effectiveSession;
+    else job.writer_session_id = effectiveSession;
+    saveQueue(root, queue);
+    if (pid > 0 && result.sessionId) updateInflightAgent(root, pid, { session_id: result.sessionId });
+    live?.publish({
+      job: job.name,
+      role,
+      kind: result.exitCode === 0 && !result.timedOut ? "exit" : "failed",
+      text: result.timedOut ? `timed out after ${harness.timeout_minutes}m` : `exit ${result.exitCode}`,
+    });
+    return {
+      ok: result.exitCode === 0 && !result.timedOut,
+      reply: result.reply,
+      stderr: result.stderr,
+      sessionId: effectiveSession,
+      exitCode: result.exitCode,
+      timedOut: result.timedOut,
+    };
+  } finally {
+    promptFile.cleanup();
+    if (pid > 0) removeInflightAgent(root, pid);
   }
-  return workerOk ? 0 : 1;
 }
 
-export async function cmdSessionSet(args: ParsedArgs): Promise<number> {
-  const root = await repoRoot();
-  const queue = resolveQueue(root, flagString(args, "run"));
-  const jobName = flagString(args, "job");
-  assert(jobName !== undefined, "--job is required");
-  const role = parseRole(args);
-  const sessionId = flagString(args, "session");
-  assert(sessionId !== undefined, "--session is required");
-
-  const job = findJob(queue, jobName);
-  if (role === "qa") job.qa_session_id = sessionId;
-  else job.writer_session_id = sessionId;
-  saveQueue(root, queue);
-  console.log(`${job.name} ${role} session: ${sessionId}`);
-  return 0;
-}
-
-export async function cmdCheckpoint(args: ParsedArgs): Promise<number> {
-  const root = await repoRoot();
-  const queue = resolveQueue(root, flagString(args, "run"));
-  const jobName = flagString(args, "job");
-  assert(jobName !== undefined, "--job is required");
-  if (queue.status === "halted") throw new QaError("Run is halted; resume the current job before checkpointing.");
-  const job = findJob(queue, jobName);
-  assert(job.phase === "qa" || job.phase === "writer", `Job "${job.name}" is ${job.phase}; nothing to checkpoint`);
-  assert(pathExists(job.worktree), `Worktree missing: ${job.worktree}`);
-
+async function checkpointJob(
+  root: string,
+  queue: JobQueue,
+  job: JobEntry,
+  live: LivePage | null,
+): Promise<void> {
   const commit = await commitAll(job.worktree, `qa(${queue.run_id}/${job.name}): ${job.name} round ${job.round}`);
   job.commit = commit;
   job.phase = "done";
@@ -340,19 +383,373 @@ export async function cmdCheckpoint(args: ParsedArgs): Promise<number> {
   const nextJob = nextPendingJob(queue);
   if (nextJob) {
     await createJobWorktree(root, queue, nextJob, commit);
-    nextJob.phase = "qa";
     console.log(`[qa] checkpointed ${job.name} @ ${shortSha(commit)}; next: ${nextJob.name}`);
+    live?.publish({
+      job: job.name,
+      kind: "checkpoint",
+      text: `checkpointed @ ${shortSha(commit)}; next: ${nextJob.name}`,
+    });
   } else {
     queue.status = "completed";
+    delete queue.halt_reason;
+    saveQueue(root, queue);
     console.log(`[qa] checkpointed ${job.name} @ ${shortSha(commit)}; run complete`);
+    live?.publish({
+      job: job.name,
+      kind: "checkpoint",
+      text: `checkpointed @ ${shortSha(commit)}; run complete`,
+    });
   }
-  saveQueue(root, queue);
+}
+
+async function runJob(
+  root: string,
+  config: QaConfig,
+  queue: JobQueue,
+  job: JobEntry,
+  live: LivePage | null,
+): Promise<boolean> {
+  const planned = resolveJobByName(config, job.name);
+  let criticHasRun = false;
+  let writerHasRun = false;
+  let lastWriterReply: string | null = null;
+
+  try {
+    while (true) {
+      job.phase = "qa";
+      saveQueue(root, queue);
+      console.log(`[qa] ${job.name}: critic round ${job.round}`);
+      live?.publish({ job: job.name, role: "qa", kind: "round", text: `critic round ${job.round}` });
+      const criticPrompt = criticHasRun && lastWriterReply !== null
+        ? followupPrompt("qa", lastWriterReply)
+        : firstTurnPrompt(planned, "qa", job.worktree, job.base_commit, lastWriterReply);
+      const critic = await invokeWorker(
+        root,
+        queue,
+        job,
+        planned.qa_harness,
+        "qa",
+        criticPrompt,
+        criticHasRun,
+        live,
+      );
+      criticHasRun = true;
+      if (!critic.ok) {
+        if (critic.stderr) console.error(critic.stderr);
+        live?.publish({
+          job: job.name,
+          role: "qa",
+          kind: "halt",
+          text: `critic exited ${critic.exitCode}${critic.timedOut ? " (timeout)" : ""}`,
+        });
+        return haltRun(
+          root,
+          queue,
+          `critic exited ${critic.exitCode}${critic.timedOut ? " (timeout)" : ""} for ${job.name} round ${job.round}`,
+        );
+      }
+
+      let criticReply = critic.reply;
+      let verdict = parseVerdict(criticReply);
+      if (verdict === "malformed") {
+        console.error(`[qa] ${job.name}: malformed critic verdict; one retry`);
+        live?.publish({ job: job.name, role: "qa", kind: "verdict", text: "malformed; one retry" });
+        const retry = await invokeWorker(
+          root,
+          queue,
+          job,
+          planned.qa_harness,
+          "qa",
+          malformedVerdictPrompt(),
+          true,
+          live,
+        );
+        if (!retry.ok) {
+          if (retry.stderr) console.error(retry.stderr);
+          live?.publish({
+            job: job.name,
+            role: "qa",
+            kind: "halt",
+            text: `critic exited ${retry.exitCode}${retry.timedOut ? " (timeout)" : ""} on verdict retry`,
+          });
+          return haltRun(
+            root,
+            queue,
+            `critic exited ${retry.exitCode}${retry.timedOut ? " (timeout)" : ""} on verdict retry for ${job.name} round ${job.round}`,
+          );
+        }
+        criticReply = retry.reply;
+        verdict = parseVerdict(criticReply);
+        if (verdict === "malformed") {
+          console.error(criticReply);
+          live?.publish({ job: job.name, role: "qa", kind: "halt", text: "malformed after one retry" });
+          return haltRun(root, queue, `malformed critic verdict after one retry for ${job.name} round ${job.round}`);
+        }
+      }
+      live?.publish({ job: job.name, role: "qa", kind: "verdict", text: verdict });
+
+      if (verdict === "clean") {
+        await checkpointJob(root, queue, job, live);
+        return true;
+      }
+
+      if (job.round > queue.max_rounds) {
+        console.error(criticReply);
+        live?.publish({
+          job: job.name,
+          role: "qa",
+          kind: "halt",
+          text: `max rounds (${queue.max_rounds}) reached with open issues`,
+        });
+        return haltRun(
+          root,
+          queue,
+          `max rounds (${queue.max_rounds}) reached with open issues for ${job.name}`,
+        );
+      }
+
+      job.phase = "writer";
+      saveQueue(root, queue);
+      console.log(`[qa] ${job.name}: writer round ${job.round}`);
+      live?.publish({ job: job.name, role: "writer", kind: "round", text: `writer round ${job.round}` });
+      const writerPrompt = writerHasRun
+        ? followupPrompt("writer", criticReply)
+        : firstTurnPrompt(planned, "writer", job.worktree, job.base_commit, criticReply);
+      const writer = await invokeWorker(
+        root,
+        queue,
+        job,
+        planned.writer_harness,
+        "writer",
+        writerPrompt,
+        writerHasRun,
+        live,
+      );
+      writerHasRun = true;
+      if (!writer.ok) {
+        if (writer.stderr) console.error(writer.stderr);
+        live?.publish({
+          job: job.name,
+          role: "writer",
+          kind: "halt",
+          text: `writer exited ${writer.exitCode}${writer.timedOut ? " (timeout)" : ""}`,
+        });
+        return haltRun(
+          root,
+          queue,
+          `writer exited ${writer.exitCode}${writer.timedOut ? " (timeout)" : ""} for ${job.name} round ${job.round}`,
+        );
+      }
+      lastWriterReply = writer.reply;
+      job.round += 1;
+      job.phase = "qa";
+      saveQueue(root, queue);
+    }
+  } catch (error) {
+    const reason = describeError(error);
+    live?.publish({ job: job.name, kind: "halt", text: reason });
+    return haltRun(root, queue, reason);
+  }
+}
+
+async function restartActiveJob(root: string, queue: JobQueue): Promise<JobEntry | null> {
+  const job = firstIncompleteJob(queue);
+  if (!job) return null;
+  const done = lastDoneJob(queue);
+  const baseCommit = job.base_commit ?? done?.commit ?? queue.user_head;
+  await createJobWorktree(root, queue, job, baseCommit);
+  return job;
+}
+
+async function executeRun(root: string, queue: JobQueue, live: LivePage | null): Promise<number> {
+  const config = loadConfig(root);
+  let job = firstIncompleteJob(queue);
+  if (!job) {
+    queue.status = "completed";
+    delete queue.halt_reason;
+    saveQueue(root, queue);
+    console.log("[qa] run complete");
+    live?.publish({ kind: "complete", text: "run complete" });
+    return 0;
+  }
+  console.log(`[qa] restarting ${job.name} from scratch`);
+  live?.publish({ job: job.name, kind: "restart", text: "restarting from scratch" });
+  job = await restartActiveJob(root, queue);
+  assert(job !== null, "No active job");
+  while (job !== null) {
+    const ok = await runJob(root, config, queue, job, live);
+    if (!ok) return 1;
+    job = firstIncompleteJob(queue);
+  }
+  return 0;
+}
+
+function killLocalChildren(root: string): void {
+  const state = loadInflight(root);
+  const mine = state.agents.filter((agent) => agent.loop_pid === process.pid);
+  for (const agent of mine) signalProcessGroup(agent.pid, "SIGTERM");
+  if (state.loop?.pid === process.pid) state.loop = null;
+  state.agents = state.agents.filter((agent) => agent.loop_pid !== process.pid);
+  saveInflight(root, state);
+}
+
+export async function cmdRun(args: ParsedArgs): Promise<number> {
+  const root = await repoRoot();
+  const queue = resolveQueue(root, flagString(args, "run"));
+  if (queue.status === "applied" || queue.status === "cleaned") {
+    throw new QaError(`Run ${queue.run_id} is ${queue.status}; start a new run instead.`);
+  }
+  if (queue.status === "completed") {
+    console.log(`[qa] run ${queue.run_id} is already complete`);
+    return 0;
+  }
+
+  ensureQaScaffold(root);
+  const lock = acquireLock(root, queue.run_id);
+  let cleanedUp = false;
+  let signalCode: number | null = null;
+  let live: LivePage | null = null;
+
+  const onSignal = (signal: NodeJS.Signals): void => {
+    if (signalCode !== null) return;
+    signalCode = signal === "SIGINT" ? 130 : 143;
+    killLocalChildren(root);
+    queue.status = "halted";
+    queue.halt_reason = `killed by ${signal}`;
+    try {
+      saveQueue(root, queue);
+    } catch {
+      // Best effort; the lock and inflight cleanup still run.
+    }
+    lock.release();
+    cleanedUp = true;
+    process.exit(signalCode);
+  };
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
+
+  try {
+    const state = pruneInflight(root);
+    const oldAgents = state.agents.filter((agent) => agent.run_id === queue.run_id);
+    const oldLoop = state.loop && state.loop.run_id === queue.run_id ? state.loop : null;
+    if (oldAgents.length > 0 || oldLoop) {
+      await terminateInflight(oldAgents, oldLoop);
+      const current = loadInflight(root);
+      const killedPids = new Set(oldAgents.map((agent) => agent.pid));
+      saveInflight(root, {
+        version: 1,
+        loop: oldLoop && current.loop?.pid === oldLoop.pid ? null : current.loop,
+        agents: current.agents.filter((agent) => !killedPids.has(agent.pid)),
+      });
+    }
+
+    setInflightLoop(root, { pid: process.pid, run_id: queue.run_id, started_at: isoNow() });
+    queue.status = "running";
+    delete queue.halt_reason;
+    saveQueue(root, queue);
+    live = await startLivePage({
+      root,
+      getQueue: () => queue,
+      onKill: async (job) => await killMatchingInflight(root, queue.run_id, job, false),
+    });
+    console.log(`[qa] live: ${live.url}`);
+    live.publish({ kind: "run", text: `run ${queue.run_id} started on ${queue.user_branch}` });
+    return await executeRun(root, queue, live);
+  } finally {
+    process.removeListener("SIGINT", onSignal);
+    process.removeListener("SIGTERM", onSignal);
+    if (live) {
+      try {
+        await live.close();
+      } catch (error) {
+        console.error(`[qa] live page close failed: ${describeError(error)}`);
+      }
+    }
+    if (!cleanedUp) {
+      const state = loadInflight(root);
+      if (state.loop?.pid === process.pid) state.loop = null;
+      state.agents = state.agents.filter((agent) => agent.loop_pid !== process.pid);
+      saveInflight(root, state);
+      lock.release();
+    }
+  }
+}
+
+export async function cmdInflight(args: ParsedArgs): Promise<number> {
+  const root = await repoRoot();
+  const state = pruneInflight(root);
+  const loop = state.loop ? { ...state.loop, alive: pidAlive(state.loop.pid) } : null;
+  const agents = state.agents.map((agent) => ({ ...agent, alive: pidAlive(agent.pid) }));
+  if (flagBool(args, "json")) {
+    console.log(JSON.stringify({ version: 1, loop, agents }, null, 2));
+    return 0;
+  }
+  if (!loop && agents.length === 0) {
+    console.log("No inflight QA processes.");
+    return 0;
+  }
+  if (loop) console.log(`loop: pid ${loop.pid}  run ${loop.run_id}  started ${loop.started_at}`);
+  for (const agent of agents) {
+    console.log(
+      `agent: pid ${agent.pid}  run ${agent.run_id}  job ${agent.job}  role ${agent.role}  harness ${agent.harness}  session ${agent.session_id ?? "-"}`,
+    );
+  }
+  return 0;
+}
+
+async function killMatchingInflight(
+  root: string,
+  runFilter: string | undefined,
+  jobFilter: string | undefined,
+  killLoop: boolean,
+): Promise<LiveKillResult> {
+  const state = pruneInflight(root);
+  const matchesRun = (runId: string): boolean => runFilter === undefined || runId.startsWith(runFilter);
+  const agents: InflightAgent[] = state.agents.filter(
+    (agent) => matchesRun(agent.run_id) && (jobFilter === undefined || agent.job === jobFilter),
+  );
+  const loop: InflightLoop | null =
+    killLoop && !jobFilter && state.loop && matchesRun(state.loop.run_id) ? state.loop : null;
+  await terminateInflight(agents, loop);
+
+  const killedPids = new Set(agents.map((agent) => agent.pid));
+  const current = loadInflight(root);
+  const nextAgents = current.agents.filter((agent) => !killedPids.has(agent.pid));
+  const nextLoop = loop && current.loop?.pid === loop.pid ? null : current.loop;
+  saveInflight(root, { version: 1, loop: nextLoop, agents: nextAgents });
+
+  return {
+    ok: agents.length > 0 || loop !== null,
+    killed_agents: agents.map((agent) => ({ pid: agent.pid, job: agent.job, role: agent.role })),
+    killed_loop: loop ? { pid: loop.pid, run_id: loop.run_id } : null,
+  };
+}
+
+export async function cmdKill(args: ParsedArgs): Promise<number> {
+  const root = await repoRoot();
+  const runFilter = flagString(args, "run");
+  const jobFilter = flagString(args, "job");
+  const result = await killMatchingInflight(root, runFilter, jobFilter, true);
+
+  if (flagBool(args, "json")) {
+    console.log(JSON.stringify(result, null, 2));
+  } else if (!result.ok) {
+    console.log("No matching inflight QA processes.");
+  } else {
+    for (const agent of result.killed_agents) {
+      console.log(`[qa] killed ${agent.job} ${agent.role} pid ${agent.pid}`);
+    }
+    if (result.killed_loop) {
+      console.log(`[qa] killed loop pid ${result.killed_loop.pid} run ${result.killed_loop.run_id}`);
+    }
+  }
   return 0;
 }
 
 function printQueue(queue: JobQueue): void {
   console.log(`Run: ${queue.run_id}`);
   console.log(`Status: ${queue.status}`);
+  if (queue.halt_reason) console.log(`Halt: ${queue.halt_reason}`);
   console.log(`Repo: ${queue.repo_root} (${queue.user_branch})`);
   console.log(`Head: ${shortSha(queue.user_head)}   Max rounds: ${queue.max_rounds}`);
   console.log("");
@@ -361,18 +758,20 @@ function printQueue(queue: JobQueue): void {
     const qaSession = job.qa_session_id ?? "-";
     const writerSession = job.writer_session_id ?? "-";
     console.log(
-      `${job.name.padEnd(18)} ${job.phase.padEnd(8)} round ${job.round}  commit ${commit}  qa ${qaSession}  writer ${writerSession}`,
+      `${job.name.padEnd(18)} ${job.phase.padEnd(8)} round ${job.round}  commit ${commit}  critic ${qaSession}  writer ${writerSession}`,
     );
     console.log(`   branch:   ${job.branch}`);
     console.log(`   worktree: ${job.worktree}`);
   }
   console.log("");
-  if (queue.status === "running") console.log(`Next: qa turn --job <name> --role <qa|writer> --message-file <file>`);
+  if (queue.status === "running" || queue.status === "halted") {
+    console.log(`Run/restart queue: qa run --run ${queue.run_id}`);
+  }
+  if (queue.status === "halted") console.log("Restart resets the incomplete job from its base; completed jobs stay done.");
   if (queue.status === "completed") {
     console.log(`Review: qa diff`);
     console.log(`Apply:  qa apply`);
   }
-  if (queue.status === "halted") console.log("Resume: read this queue, then continue the current job with its session ids.");
   if (queue.status === "applied") console.log("Cleanup: qa cleanup");
 }
 
@@ -507,7 +906,7 @@ export async function cmdCleanup(args: ParsedArgs): Promise<number> {
 export async function cmdList(args: ParsedArgs): Promise<number> {
   const root = await optionalRepoRoot();
   const config = loadConfig(root);
-  const jobs = registrySummary(config);
+  const jobs = registrySummary();
   if (flagBool(args, "json")) {
     console.log(
       JSON.stringify(
@@ -526,7 +925,7 @@ export async function cmdList(args: ParsedArgs): Promise<number> {
   }
   console.log(`Config: ${config.basePath}`);
   if (config.targetPath) console.log(`Target override: ${config.targetPath}`);
-  console.log(`Default qa harness: ${config.defaults.qa_harness}`);
+  console.log(`Default critic harness: ${config.defaults.qa_harness}`);
   console.log(`Default writer harness: ${config.defaults.writer_harness}`);
   console.log("");
   for (const job of jobs) {
@@ -560,7 +959,9 @@ export async function cmdDoctor(args: ParsedArgs): Promise<number> {
   const singleTurnHarnesses: string[] = [];
   if (config) {
     if (config.targetPath) warnings.push(`target override active: ${config.targetPath}`);
-    for (const [index, name] of config.registry.entries()) {
+    const names = listJobNames();
+    if (names.length === 0) errors.push("no jobs found under jobs/");
+    for (const [index, name] of names.entries()) {
       try {
         resolveJobByName(config, name);
       } catch (error) {
@@ -589,7 +990,7 @@ export async function cmdDoctor(args: ParsedArgs): Promise<number> {
     if (!(await hasCommits(root))) errors.push("repo has no commits");
     if (!(await currentBranch(root))) warnings.push("detached HEAD; runs need a branch");
     if (await hasUnmerged(root)) errors.push("unmerged files present");
-    if (await isQaStateTracked(root)) errors.push(".qa/runs or .qa/lock is tracked");
+    if (await isQaStateTracked(root)) errors.push(".qa/runs, .qa/lock, or .qa/inflight.json is tracked");
     if (await isDirty(root)) warnings.push("working tree is dirty; init requires a clean tree");
   } else {
     errors.push("not inside a Git repository");
@@ -618,29 +1019,29 @@ export async function cmdConfig(args: ParsedArgs): Promise<number> {
   console.log(`qa home: ${toolRoot()}`);
   console.log(`base config: ${config.basePath}`);
   console.log(`target config: ${config.targetPath ?? "(none)"}`);
-  console.log(`default qa harness: ${config.defaults.qa_harness}`);
+  console.log(`default critic harness: ${config.defaults.qa_harness}`);
   console.log(`default writer harness: ${config.defaults.writer_harness}`);
-  console.log(`jobs: ${config.registry.join(", ")}`);
+  console.log(`jobs: ${listJobNames().join(", ")}`);
   return 0;
 }
 
 export function cmdHelp(): number {
-  console.log(`qa — critic/writer relay runner
+  console.log(`qa — critic/writer QA runner
 
 Usage:
   qa list [--json]
   qa doctor [--json]
   qa init --jobs "2,1,4" --max-rounds 3 [--dry-run] [--allow-detached]
-  qa turn --job <name> --role qa|writer --message-file <file> [--session <id>] [--new] [--json]
-  qa session --job <name> --role qa|writer --session <id>
-  qa checkpoint --job <name>
+  qa run [--run <id>]
   qa status [--run <id>] [--json]
+  qa inflight [--json]
+  qa kill [--run <id>] [--job <name>] [--json]
   qa diff [--run <id>] [--from <job|0>] [--to <job>] [--patch] [--quiet]
   qa apply [--run <id>] [--to <job>] [--dry-run] [--force] [--3way]
   qa cleanup [--run <id>] [--force] [--keep-artifacts]
   qa config [--json]
 
-Only job-queue.json is persisted. Findings and learnings live in the orchestrator's memory.
+Persisted per repo: the job queue and the inflight PID list. There is no transcript log.
 Temporary branches: qa/<run_id>/<job>.
 `);
   return 0;

@@ -1,51 +1,51 @@
-# How to talk to me
+# Quality and standards
 
-- Compact, Singlish-efficient prose. No preamble. Summary first, then detail.
-- Casual, direct, skimmable. Jargon allowed; explain uncommon terms briefly.
-- Taxonomy lock: once a term is chosen, keep it. Current terms: **run**, **job**, **queue**,
-  **phase**, **round**, **critic**, **writer**, **worktree**, **session**, **checkpoint**, **apply**,
-  **cleanup**.
-- Joint calls are sensible defaults. Bounce back only when the answer is taste, policy, or
-  objective-but-unknown. State assumptions when you proceed.
+## Change discipline
 
-# This repo
+- Ship the smallest correct change. Prefer deleting to adding, and keep one source of truth.
+- Add an abstraction only when it removes more moving parts than it introduces. Skip speculative
+  flags, layers, and future scaffolding.
+- Keep dependencies tiny: Node.js only, zero runtime dependencies.
+- Let the engine own the queue loop. The frontman starts, watches, stops, reviews, applies, and
+  cleans up; the Critic and Writer sessions inspect and edit code.
+- Keep durable state to `.qa/runs/<run_id>/job-queue.json` and `.qa/inflight.json`. Serve live
+  status from memory.
+- Keep `qa apply` as the only write to the user's branch, and leave applied changes uncommitted.
+- Discover jobs at runtime from `jobs/<name>/JOB.md`. Keep job definitions and their role/reference
+  skills as data under `jobs/`; keep job names out of the engine and `qa.json`.
 
-`qa-skills` is a tiny relay engine plus the role skills. One orchestrator agent passes messages
-between a Critic and a Writer, one job at a time. The engine is dumb on purpose.
+## Correctness and security
 
-## Rules
+- Reproduce a defect before fixing it. Patch the narrowest correct boundary and fail closed on
+  invalid input, stale state, and failed checks.
+- Preserve valid behavior alongside every guard. Test the original failure and the adjacent normal
+  path.
+- Validate persisted input before acting on paths, PIDs, commands, or process groups. Treat loopback
+  servers and local state files as trust boundaries.
+- Keep untrusted input away from shells, paths, logs, and error output. Use argument arrays, safe
+  quoting, and explicit allowlists.
+- Treat every worker turn as an independent resumable session. Resume the stored session id on
+  every later turn; surface a missing session or resume template as a halt.
+- Keep worker output as raw CLI text. Only the Critic's final `CLEAN` or `ISSUES` line ends a
+  round.
+- Put worker tool allowlists in harness startup config in `qa.json` and in skill `allowed-tools`
+  frontmatter. Keep Critic sessions read-only and Writer sessions scoped to the finding.
 
-1. Engine is non-LLM and stateless between calls: run one harness turn, checkpoint a job, apply,
-   clean. The orchestrator agent owns the loop and the relay.
-2. The only durable state is `.qa/runs/<run_id>/job-queue.json`. Do not add logs, transcripts,
-   `findings.jsonl`, or `learnings.jsonl`.
-3. Findings and learnings live in the orchestrator's context. Relay the actual reply; do not
-   summarize it.
-4. Never commit, merge, or reset the user's real branch. `qa apply` is the only write to it, and it
-   leaves changes uncommitted.
-5. `qa init` requires a clean tree. Job 1 branches from `HEAD`; each checkpoint creates the next
-   worktree from the previous commit.
-6. Each job runs Critic → Writer until the Critic is clean or the user's `--max-rounds` is hit.
-   There is no default round limit.
-7. Workers are independent resumable sessions, not sub-agents. Every turn after the first must
-   resume the stored session id. A harness needs a `resume` template; a missing template or id is an
-   error, not a silent fresh session.
-8. Job definitions and their Critic/Writer skills are data under `jobs/<name>/`, not code. Do not
-   hardcode job names in the engine.
-9. Keep dependencies tiny. Node only, zero runtime deps.
-10. Engine changes need `npm run typecheck` and `npm test`.
-11. Prefer deleting to adding. One source of truth. No speculative abstractions, flags, or layers
-    for a future that has not arrived.
+## Tests and proof
 
-## Status
+- Pin every fixed bug or vulnerability with a regression test at the level where it lives. Cover
+  hostile inputs, malformed state, and failure paths when they define the boundary.
+- Run `npm run typecheck` and `npm test` before finishing. Report what was actually verified and
+  what remains unverified.
+- Leave commits, merges, pushes, and resets to the user unless explicitly requested.
 
-The relay engine (`init`, `turn`, `session`, `checkpoint`, `status`, `diff`, `apply`, `cleanup`) and
-its e2e tests exist. The orchestrator skill is under `skills/qa-runner/`. Each of the five jobs has
-`JOB.md`, `critic/SKILL.md`, and `writer/SKILL.md` under `jobs/<name>/`. The root `README.md` tracks
-harness verification.
+## Docs and skills
 
-Every harness uses the same model: launch the first turn, resume every later turn. A harness
-without a resume template is not ready for a relay; `doctor` lists it. Resume flags and session-id
-capture are verified for opencode, kilo, claude, and codex; codex's resume was exercised end-to-end.
-Cline advertises `--id` but did not accept a prompt with it in testing, so its resume is unverified.
-The rest are unverified.
+- Keep `README.md` clean: a short description, one flow diagram, and harness verification.
+- Keep `AGENT.md` focused on quality and standards.
+- Write `qa-frontman.md` and every job skill actor-first, positively framed, short, and pithy: say
+  what the actor does and what good output looks like.
+- Keep terminology consistent: run, job, queue, phase, round, Critic, Writer, worktree, session,
+  checkpoint, apply, cleanup, frontman.
+- Lead with the outcome, stay skimmable, and state assumptions when proceeding on a sensible
+  default.

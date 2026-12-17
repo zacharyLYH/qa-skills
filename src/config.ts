@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
@@ -6,6 +6,7 @@ import type {
   JobManifest,
   JobOverride,
   QaConfig,
+  ReferenceSkill,
   ResolvedHarness,
   ResolvedJob,
   Role,
@@ -66,6 +67,15 @@ function parseFile(path: string): RawDict {
   return asDict(parsed, path);
 }
 
+function parseEnv(value: unknown, label: string): Record<string, string> {
+  const raw = asDict(value, label);
+  const env: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(raw)) {
+    env[key] = asString(entry, `${label}.${key}`);
+  }
+  return env;
+}
+
 function buildHarness(value: unknown, label: string): HarnessDef {
   const raw = asDict(value, label);
   const launch = asStringArray(raw.launch, `${label}.launch`);
@@ -94,6 +104,9 @@ function buildHarness(value: unknown, label: string): HarnessDef {
   if (raw.session_id_regex !== undefined) {
     harness.session_id_regex = asString(raw.session_id_regex, `${label}.session_id_regex`);
   }
+  if (raw.env !== undefined) {
+    harness.env = parseEnv(raw.env, `${label}.env`);
+  }
   return harness;
 }
 
@@ -118,7 +131,6 @@ function mergeRaw(base: RawDict, override: RawDict): RawDict {
     const overrideSection = override[key] === undefined ? {} : asDict(override[key], key);
     merged[key] = { ...baseSection, ...overrideSection };
   }
-  if (override.jobs !== undefined) merged.jobs = override.jobs;
   if (override.version !== undefined) merged.version = override.version;
   return merged;
 }
@@ -134,10 +146,6 @@ function buildConfig(raw: RawDict, basePath: string, targetPath: string | null):
     harnesses[name] = buildHarness(value, `harnesses.${name}`);
   }
   assert(Object.keys(harnesses).length > 0, "qa.json needs at least one harness");
-
-  const registry = asStringArray(raw.jobs, "jobs");
-  assert(registry.length > 0, "qa.json jobs registry is empty");
-  assert(new Set(registry).size === registry.length, "qa.json jobs registry has duplicates");
 
   const rawOverrides = raw.job_overrides === undefined ? {} : asDict(raw.job_overrides, "job_overrides");
   const overrides: Record<string, JobOverride> = {};
@@ -163,7 +171,7 @@ function buildConfig(raw: RawDict, basePath: string, targetPath: string | null):
     `defaults.writer_harness "${defaults.writer_harness}" is not defined`,
   );
 
-  return { version, defaults, harnesses, registry, overrides, basePath, targetPath };
+  return { version, defaults, harnesses, overrides, basePath, targetPath };
 }
 
 export function loadConfig(repoRoot: string | null): QaConfig {
@@ -182,7 +190,25 @@ function parseFrontmatter(text: string, path: string): { meta: RawDict; body: st
   return { meta, body: (match[2] ?? "").trim() };
 }
 
+function stripSkillFrontmatter(text: string): string {
+  const match = /^---\s*\r?\n[\s\S]*?\r?\n---\s*(?:\r?\n|$)([\s\S]*)$/.exec(text);
+  return (match ? (match[1] ?? "") : text).trim();
+}
+
+export function listJobNames(): string[] {
+  const jobsDir = join(qaHome(), "jobs");
+  if (!existsSync(jobsDir)) return [];
+  return readdirSync(jobsDir)
+    .filter((name) => !name.startsWith(".") && !name.startsWith("_"))
+    .filter((name) => existsSync(join(jobsDir, name, "JOB.md")))
+    .sort();
+}
+
 export function loadManifest(jobName: string): JobManifest {
+  assert(
+    listJobNames().includes(jobName),
+    `Job "${jobName}" not found under ${join(qaHome(), "jobs")}`,
+  );
   const file = join(qaHome(), "jobs", jobName, "JOB.md");
   if (!existsSync(file)) throw new QaError(`Job "${jobName}" has no JOB.md at ${file}`);
   const { meta, body } = parseFrontmatter(readFileSync(file, "utf8"), file);
@@ -198,9 +224,37 @@ export function loadManifest(jobName: string): JobManifest {
       meta.writer_harness === undefined ? undefined : asString(meta.writer_harness, `${jobName}:writer_harness`),
     model:
       meta.model === undefined ? undefined : meta.model === null ? null : asString(meta.model, `${jobName}:model`),
+    skills: asStringArray(meta.skills, `${jobName}:skills`),
     body,
     file,
   };
+}
+
+function loadRoleSkill(jobName: string, role: Role): string {
+  const folder = role === "qa" ? "critic" : "writer";
+  const path = join(qaHome(), "jobs", jobName, folder, "SKILL.md");
+  if (!existsSync(path)) throw new QaError(`Job "${jobName}" has no ${folder} skill at ${path}`);
+  const body = stripSkillFrontmatter(readFileSync(path, "utf8"));
+  assert(body.length > 0, `Job "${jobName}" ${folder}/SKILL.md needs a prompt body`);
+  return body;
+}
+
+function loadReferenceSkills(jobName: string, names: string[]): ReferenceSkill[] {
+  const seen = new Set<string>();
+  const skills: ReferenceSkill[] = [];
+  for (const name of names) {
+    assert(/^[a-z0-9][a-z0-9-]*$/.test(name), `Job "${jobName}" has invalid reference skill "${name}"`);
+    assert(!seen.has(name), `Job "${jobName}" lists reference skill "${name}" more than once`);
+    seen.add(name);
+    const path = join(qaHome(), "jobs", jobName, name, "SKILL.md");
+    if (!existsSync(path)) {
+      throw new QaError(`Job "${jobName}" references missing skill "${name}" at ${path}`);
+    }
+    const body = stripSkillFrontmatter(readFileSync(path, "utf8"));
+    assert(body.length > 0, `Reference skill "${name}" needs a prompt body`);
+    skills.push({ name, body });
+  }
+  return skills;
 }
 
 function roleHarnessName(
@@ -245,10 +299,13 @@ function resolveHarness(
     resume: harness.resume ? [...harness.resume] : null,
     timeout_minutes: override?.timeout_minutes ?? harness.timeout_minutes ?? config.defaults.timeout_minutes,
     session_id_regex: sessionIdRegex,
+    env: { ...(harness.env ?? {}) },
   };
 }
 
-export function parseJobOrder(spec: string, config: QaConfig): number[] {
+export function parseJobOrder(spec: string): number[] {
+  const names = listJobNames();
+  assert(names.length > 0, `No jobs found under ${join(qaHome(), "jobs")}`);
   const chunks = spec
     .split(/[,\s]+/)
     .map((chunk) => chunk.trim())
@@ -258,7 +315,7 @@ export function parseJobOrder(spec: string, config: QaConfig): number[] {
   for (const chunk of chunks) {
     assert(/^\d+$/.test(chunk), `Job index "${chunk}" is not a number`);
     const index = Number(chunk);
-    assert(index >= 1 && index <= config.registry.length, `Job index ${index} is outside 1..${config.registry.length}`);
+    assert(index >= 1 && index <= names.length, `Job index ${index} is outside 1..${names.length}`);
     assert(!indices.includes(index), `Job index ${index} is repeated; each job runs once per run`);
     indices.push(index);
   }
@@ -266,9 +323,10 @@ export function parseJobOrder(spec: string, config: QaConfig): number[] {
 }
 
 export function resolveJobs(config: QaConfig, indices: number[]): ResolvedJob[] {
+  const names = listJobNames();
   return indices.map((index) => {
-    const name = config.registry[index - 1];
-    assert(name !== undefined, `Job index ${index} has no registry entry`);
+    const name = names[index - 1];
+    assert(name !== undefined, `Job index ${index} has no runtime job entry`);
     const manifest = loadManifest(name);
     const override = config.overrides[name];
     return {
@@ -276,6 +334,9 @@ export function resolveJobs(config: QaConfig, indices: number[]): ResolvedJob[] 
       description: manifest.description,
       body: manifest.body,
       definition: manifest.file,
+      critic_skill: loadRoleSkill(name, "qa"),
+      writer_skill: loadRoleSkill(name, "writer"),
+      references: loadReferenceSkills(name, manifest.skills),
       qa_harness: resolveHarness(config, manifest, override, "qa"),
       writer_harness: resolveHarness(config, manifest, override, "writer"),
     };
@@ -283,18 +344,19 @@ export function resolveJobs(config: QaConfig, indices: number[]): ResolvedJob[] 
 }
 
 export function resolveJobByName(config: QaConfig, name: string): ResolvedJob {
-  const index = config.registry.indexOf(name);
-  assert(index !== -1, `Job "${name}" is not in the qa.json jobs registry`);
+  const names = listJobNames();
+  const index = names.indexOf(name);
+  assert(index !== -1, `Job "${name}" is not available under ${join(qaHome(), "jobs")}`);
   return resolveJobs(config, [index + 1])[0] as ResolvedJob;
 }
 
-export function registrySummary(config: QaConfig): Array<{
+export function registrySummary(): Array<{
   index: number;
   name: string;
   description: string;
   error?: string;
 }> {
-  return config.registry.map((name, position) => {
+  return listJobNames().map((name, position) => {
     try {
       const manifest = loadManifest(name);
       return { index: position + 1, name, description: manifest.description };

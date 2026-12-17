@@ -8,52 +8,47 @@
   "harnesses": {
     "opencode": {
       "model": null,
+      "env": {
+        "OPENCODE_CONFIG_CONTENT": "{\"permission\":{\"read\":\"allow\",\"glob\":\"allow\",\"grep\":\"allow\",\"list\":\"allow\",\"edit\":\"deny\",\"bash\":\"deny\",\"webfetch\":\"deny\",\"websearch\":\"deny\",\"task\":\"deny\",\"skill\":\"deny\",\"question\":\"deny\",\"todowrite\":\"deny\",\"external_directory\":\"deny\"}}"
+      },
       "launch": [
         "opencode",
         "run",
-        "--format",
-        "json",
         "{prompt}"
       ],
       "resume": [
         "opencode",
         "run",
-        "--format",
-        "json",
         "--session",
         "{session_id}",
         "{prompt}"
-      ],
-      "session_id_regex": "\"sessionID\"\\s*:\\s*\"([^\"]+)\""
+      ]
     },
     "opencode-auto": {
       "model": null,
+      "env": {
+        "OPENCODE_CONFIG_CONTENT": "{\"permission\":{\"read\":\"allow\",\"glob\":\"allow\",\"grep\":\"allow\",\"list\":\"allow\",\"edit\":\"allow\",\"bash\":\"deny\",\"webfetch\":\"deny\",\"websearch\":\"deny\",\"task\":\"deny\",\"skill\":\"deny\",\"question\":\"deny\",\"todowrite\":\"deny\",\"external_directory\":\"deny\"}}"
+      },
       "launch": [
         "opencode",
         "run",
-        "--format",
-        "json",
         "--auto",
         "{prompt}"
       ],
       "resume": [
         "opencode",
         "run",
-        "--format",
-        "json",
         "--session",
         "{session_id}",
         "--auto",
         "{prompt}"
-      ],
-      "session_id_regex": "\"sessionID\"\\s*:\\s*\"([^\"]+)\""
+      ]
     },
     "codex": {
       "model": null,
       "launch": [
         "codex",
         "exec",
-        "--json",
         "--sandbox",
         "read-only",
         "{prompt}"
@@ -62,18 +57,16 @@
         "codex",
         "exec",
         "resume",
-        "--json",
         "{session_id}",
         "{prompt}"
       ],
-      "session_id_regex": "\"thread_id\"\\s*:\\s*\"([^\"]+)\""
+      "session_id_regex": "session id:\\s*([0-9a-f-]+)"
     },
     "codex-auto": {
       "model": null,
       "launch": [
         "codex",
         "exec",
-        "--json",
         "--sandbox",
         "workspace-write",
         "{prompt}"
@@ -82,53 +75,42 @@
         "codex",
         "exec",
         "resume",
-        "--json",
         "{session_id}",
         "{prompt}"
       ],
-      "session_id_regex": "\"thread_id\"\\s*:\\s*\"([^\"]+)\""
+      "session_id_regex": "session id:\\s*([0-9a-f-]+)"
     },
     "claude": {
       "model": null,
       "launch": [
         "claude",
         "--print",
-        "--output-format",
-        "json",
         "{prompt}"
       ],
       "resume": [
         "claude",
         "--print",
-        "--output-format",
-        "json",
         "--resume",
         "{session_id}",
         "{prompt}"
-      ],
-      "session_id_regex": "\"session_id\"\\s*:\\s*\"([^\"]+)\""
+      ]
     },
     "claude-auto": {
       "model": null,
       "launch": [
         "claude",
         "--print",
-        "--output-format",
-        "json",
         "--dangerously-skip-permissions",
         "{prompt}"
       ],
       "resume": [
         "claude",
         "--print",
-        "--output-format",
-        "json",
         "--resume",
         "{session_id}",
         "--dangerously-skip-permissions",
         "{prompt}"
-      ],
-      "session_id_regex": "\"session_id\"\\s*:\\s*\"([^\"]+)\""
+      ]
     },
     "gemini": {
       "model": null,
@@ -293,7 +275,6 @@
       "model": null,
       "launch": [
         "cline",
-        "--json",
         "-p",
         "{prompt}"
       ]
@@ -311,49 +292,32 @@
       "launch": [
         "kilo",
         "run",
-        "--format",
-        "json",
         "{prompt}"
       ],
       "resume": [
         "kilo",
         "run",
-        "--format",
-        "json",
         "--session",
         "{session_id}",
         "{prompt}"
-      ],
-      "session_id_regex": "\"sessionID\"\\s*:\\s*\"([^\"]+)\""
+      ]
     },
     "kilo-auto": {
       "model": null,
       "launch": [
         "kilo",
         "run",
-        "--format",
-        "json",
         "--auto",
         "{prompt}"
       ],
       "resume": [
         "kilo",
         "run",
-        "--format",
-        "json",
         "--session",
         "{session_id}",
         "--auto",
         "{prompt}"
-      ],
-      "session_id_regex": "\"sessionID\"\\s*:\\s*\"([^\"]+)\""
+      ]
     }
-  },
-  "jobs": [
-    "bug-hunter",
-    "adversarial",
-    "smell-complexity",
-    "simplifier",
-    "outside-the-box"
-  ]
+  }
 }

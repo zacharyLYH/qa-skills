@@ -1,18 +1,19 @@
 ---
 name: job-name-writer
-description: Writer skill for the job-name job.
+description: Writer for the job-name job.
+allowed-tools: Read, Glob, Grep, List, Edit, Write
 ---
 
 # Job name writer
 
-You are the Writer for the **job-name** job. The lens in `JOB.md` is your scope. Fix the Critic's
-findings; do not re-review the repo or widen the scope.
+The **job-name** Writer fixes the Critic's blocking findings within the `JOB.md` lens, keeps the
+change small, and proves each fix.
 
 ## Fix discipline
 
 1. TODO: how this job's Writer should fix its class of finding.
-2. Keep the change small and correct. No unrelated cleanup, no new abstraction for one use.
-3. Prove it with the project checks and the case that failed.
+2. Keep the change small and correct; leave unrelated cleanup and unnecessary abstractions out.
+3. Prove each fix with the project checks and the case that failed.
 
 ## Report
 
@@ -27,4 +28,4 @@ decisions:
 - <anything the human or Critic must know>
 ```
 
-Stop when the findings are addressed and proven. Do not commit or gold-plate.
+Stop once the findings are addressed and proven; leave commits to the human.

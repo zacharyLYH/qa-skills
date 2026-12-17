@@ -4,123 +4,139 @@ import { join } from "node:path";
 import test from "node:test";
 import { qa, qaJson, setupProject, write } from "./support.ts";
 
-test("resume: persisted session ids, override, and --new", { timeout: 120_000 }, () => {
-  const { root, target, home } = setupProject();
-  const env = { QA_HOME: home };
-  assert.equal(qa(["init", "--jobs", "1", "--max-rounds", "3"], target, env).code, 0);
+test("verdict: malformed critic verdict gets one retry", { timeout: 120_000 }, () => {
+  const { target, home, logPath, stateDir } = setupProject();
+  const env = {
+    QA_HOME: home,
+    HARNESS_LOG: logPath,
+    HARNESS_STATE: stateDir,
+    CRITIC_MODE: "malformed-once",
+    ECHO_PROMPT: "1",
+  };
+  assert.equal(qa(["init", "--jobs", "1", "--max-rounds", "1"], target, env).code, 0);
+  const run = qa(["run"], target, env);
+  assert.equal(run.code, 0, run.stdout + run.stderr);
 
-  const qaMessage = join(root, "qa.md");
-  const writerMessage = join(root, "writer.md");
-  write(qaMessage, "find issues");
-  write(writerMessage, "fix issues");
+  const status = qaJson<{
+    status: string;
+    jobs: Array<{ phase: string; qa_session_id: string | null; writer_session_id: string | null }>;
+  }>(["status", "--json"], target, env);
+  assert.equal(status.status, "completed");
+  assert.equal(status.jobs[0]?.phase, "done");
+  assert.equal(status.jobs[0]?.qa_session_id, "sess-lens-qa");
+  assert.equal(status.jobs[0]?.writer_session_id, null);
 
-  const firstQa = qaJson<{ session_id: string }>(
-    ["turn", "--job", "lens", "--role", "qa", "--message-file", qaMessage, "--json"],
-    target,
-    env,
-  );
-  assert.equal(firstQa.session_id, "sess-qa-1");
-
-  const afterQa = qaJson<{ jobs: Array<{ phase: string; qa_session_id: string }> }>(
-    ["status", "--json"],
-    target,
-    env,
-  );
-  assert.equal(afterQa.jobs[0]?.phase, "writer");
-  assert.equal(afterQa.jobs[0]?.qa_session_id, "sess-qa-1");
-
-  assert.equal(
-    qa(["session", "--job", "lens", "--role", "qa", "--session", "manual-qa"], target, env).code,
-    0,
-  );
-
-  const writer = qaJson<{ phase: string }>(
-    ["turn", "--job", "lens", "--role", "writer", "--message-file", writerMessage, "--json"],
-    target,
-    env,
-  );
-  assert.equal(writer.phase, "qa");
-
-  const resumedQa = qaJson<{ reply: string; session_id: string }>(
-    ["turn", "--job", "lens", "--role", "qa", "--message-file", qaMessage, "--json"],
-    target,
-    env,
-  );
-  assert.match(resumedQa.reply, /session_input=manual-qa/);
-  assert.equal(resumedQa.session_id, "manual-qa");
-
-  const freshWriter = qaJson<{ session_id: string }>(
-    ["turn", "--job", "lens", "--role", "writer", "--message-file", writerMessage, "--new", "--json"],
-    target,
-    env,
-  );
-  assert.equal(freshWriter.session_id, "sess-writer-1");
-
+  const log = readFileSync(logPath, "utf8");
+  assert.equal((log.match(/=== role=qa job=lens/g) ?? []).length, 2);
+  assert.equal((log.match(/=== role=writer job=lens/g) ?? []).length, 0);
   assert.equal(qa(["cleanup", "--force"], target, env).code, 0);
 });
 
-test("resume: a non-first turn without a session id is an error", { timeout: 120_000 }, () => {
-  const { root, target, home } = setupProject();
-  const configPath = join(home, "qa.json");
+test("limits: max rounds is critic+writer loops and rerun restarts incomplete job", { timeout: 120_000 }, () => {
+  const project = setupProject();
+  const { target, home, logPath, stateDir } = project;
+  const baseEnv = { QA_HOME: home, HARNESS_LOG: logPath, HARNESS_STATE: stateDir };
+  assert.equal(qa(["init", "--jobs", "1", "--max-rounds", "2"], target, baseEnv).code, 0);
+
+  const haltedRun = qa(["run"], target, { ...baseEnv, CRITIC_MODE: "always-issues" });
+  assert.equal(haltedRun.code, 1);
+  const halted = qaJson<{
+    status: string;
+    halt_reason?: string;
+    jobs: Array<{ phase: string; round: number; worktree: string }>;
+  }>(["status", "--json"], target, baseEnv);
+  assert.equal(halted.status, "halted");
+  assert.match(halted.halt_reason ?? "", /max rounds \(2\) reached/);
+  assert.equal(halted.jobs[0]?.phase, "qa");
+  assert.equal(halted.jobs[0]?.round, 3);
+
+  const log = readFileSync(logPath, "utf8");
+  assert.equal((log.match(/=== role=qa job=lens/g) ?? []).length, 3);
+  assert.equal((log.match(/=== role=writer job=lens/g) ?? []).length, 2);
+
+  const rerun = qa(["run"], target, baseEnv);
+  assert.equal(rerun.code, 0, rerun.stdout + rerun.stderr);
+  assert.match(rerun.stdout, /restarting lens from scratch/);
+  const completed = qaJson<{
+    status: string;
+    jobs: Array<{ phase: string; round: number; worktree: string }>;
+  }>(["status", "--json"], target, baseEnv);
+  assert.equal(completed.status, "completed");
+  assert.equal(completed.jobs[0]?.phase, "done");
+  assert.equal(completed.jobs[0]?.round, 2);
+  const worktree = completed.jobs[0]?.worktree;
+  assert.ok(worktree);
+  assert.equal(readFileSync(join(worktree, "src.txt"), "utf8"), "writer-lens\n");
+  assert.equal(qa(["cleanup", "--force"], target, baseEnv).code, 0);
+});
+
+test("restart: completed jobs stay done and the failed job restarts from its base", { timeout: 120_000 }, () => {
+  const { target, home, logPath, stateDir } = setupProject();
+  const env = { QA_HOME: home, HARNESS_LOG: logPath, HARNESS_STATE: stateDir };
+  assert.equal(qa(["init", "--jobs", "1,2", "--max-rounds", "1"], target, env).code, 0);
+
+  const failed = qa(["run"], target, { ...env, FAIL_ROLE: "qa", FAIL_JOB: "second" });
+  assert.equal(failed.code, 1);
+  const halted = qaJson<{
+    status: string;
+    jobs: Array<{ name: string; phase: string; commit: string | null }>;
+  }>(["status", "--json"], target, env);
+  assert.equal(halted.status, "halted");
+  assert.equal(halted.jobs[0]?.phase, "done");
+  const firstCommit = halted.jobs[0]?.commit;
+  assert.ok(firstCommit);
+  assert.equal(halted.jobs[1]?.phase, "qa");
+
+  const rerun = qa(["run"], target, env);
+  assert.equal(rerun.code, 0, rerun.stdout + rerun.stderr);
+  assert.match(rerun.stdout, /restarting second from scratch/);
+  const completed = qaJson<{
+    status: string;
+    jobs: Array<{ name: string; phase: string; commit: string | null }>;
+  }>(["status", "--json"], target, env);
+  assert.equal(completed.status, "completed");
+  assert.equal(completed.jobs[0]?.commit, firstCommit);
+  assert.equal(completed.jobs[1]?.phase, "done");
+  assert.equal(qa(["cleanup", "--force"], target, env).code, 0);
+});
+
+test("failures: worker exit, missing session, unknown flags, dirty init", { timeout: 120_000 }, () => {
+  const project = setupProject();
+  const { target, home, logPath, stateDir } = project;
+  const env = { QA_HOME: home, HARNESS_LOG: logPath, HARNESS_STATE: stateDir };
+  assert.equal(qa(["init", "--jobs", "1", "--max-rounds", "2"], target, env).code, 0);
+
+  const failed = qa(["run"], target, { ...env, FAIL_ROLE: "qa", FAIL_JOB: "lens" });
+  assert.equal(failed.code, 1);
+  const halted = qaJson<{ status: string; halt_reason?: string }>(["status", "--json"], target, env);
+  assert.equal(halted.status, "halted");
+  assert.match(halted.halt_reason ?? "", /critic exited 9/);
+  assert.equal(qa(["cleanup", "--force"], target, env).code, 0);
+
+  const noRegex = setupProject();
+  const configPath = join(noRegex.home, "qa.json");
   const config = JSON.parse(readFileSync(configPath, "utf8")) as {
     defaults: { qa_harness: string; writer_harness: string };
   };
   config.defaults.qa_harness = "noregex";
   config.defaults.writer_harness = "noregex";
   write(configPath, JSON.stringify(config, null, 2));
-  const env = { QA_HOME: home };
-  assert.equal(qa(["init", "--jobs", "1", "--max-rounds", "3"], target, env).code, 0);
-
-  const qaMessage = join(root, "qa.md");
-  const writerMessage = join(root, "writer.md");
-  write(qaMessage, "find issues");
-  write(writerMessage, "fix issues");
-  assert.equal(qa(["turn", "--job", "lens", "--role", "qa", "--message-file", qaMessage], target, env).code, 0);
-  assert.equal(qa(["turn", "--job", "lens", "--role", "writer", "--message-file", writerMessage], target, env).code, 0);
-
-  const secondQa = qa(["turn", "--job", "lens", "--role", "qa", "--message-file", qaMessage], target, env);
-  assert.equal(secondQa.code, 1);
-  assert.match(secondQa.stderr, /No qa session id/);
-  assert.equal(qa(["cleanup", "--force"], target, env).code, 0);
-});
-
-test("failures: worker exit halts, unknown flags and dirty init are errors", { timeout: 120_000 }, () => {
-  const { root, target, home } = setupProject();
-  const env = { QA_HOME: home };
-  assert.equal(qa(["init", "--jobs", "1", "--max-rounds", "2"], target, env).code, 0);
-
-  const message = join(root, "qa.md");
-  write(message, "find issues");
-
-  const wrongOrder = qa(["turn", "--job", "lens", "--role", "writer", "--message-file", message], target, env);
-  assert.equal(wrongOrder.code, 1);
-  assert.match(wrongOrder.stderr, /expected the qa turn/);
-
-  const failed = qa(
-    ["turn", "--job", "lens", "--role", "qa", "--message-file", message, "--json"],
-    target,
-    { ...env, FAIL_ROLE: "qa" },
+  const noRegexEnv = {
+    QA_HOME: noRegex.home,
+    HARNESS_LOG: noRegex.logPath,
+    HARNESS_STATE: noRegex.stateDir,
+  };
+  assert.equal(qa(["init", "--jobs", "1", "--max-rounds", "3"], noRegex.target, noRegexEnv).code, 0);
+  const noSession = qa(["run"], noRegex.target, noRegexEnv);
+  assert.equal(noSession.code, 1);
+  const noSessionStatus = qaJson<{ status: string; halt_reason?: string }>(
+    ["status", "--json"],
+    noRegex.target,
+    noRegexEnv,
   );
-  assert.equal(failed.code, 1);
-  const failedTurn = JSON.parse(failed.stdout) as { ok: boolean; exit_code: number; phase: string };
-  assert.equal(failedTurn.ok, false);
-  assert.equal(failedTurn.exit_code, 9);
-  assert.equal(failedTurn.phase, "qa");
-
-  const halted = qaJson<{ status: string }>(["status", "--json"], target, env);
-  assert.equal(halted.status, "halted");
-  const blockedCheckpoint = qa(["checkpoint", "--job", "lens"], target, env);
-  assert.equal(blockedCheckpoint.code, 1);
-  assert.match(blockedCheckpoint.stderr, /halted/);
-
-  const recovered = qaJson<{ ok: boolean }>(
-    ["turn", "--job", "lens", "--role", "qa", "--message-file", message, "--json"],
-    target,
-    env,
-  );
-  assert.equal(recovered.ok, true);
-  assert.equal(qaJson<{ status: string }>(["status", "--json"], target, env).status, "running");
-  assert.equal(qa(["cleanup", "--force"], target, env).code, 0);
+  assert.equal(noSessionStatus.status, "halted");
+  assert.match(noSessionStatus.halt_reason ?? "", /No qa session id/);
+  assert.equal(qa(["cleanup", "--force"], noRegex.target, noRegexEnv).code, 0);
 
   const unknownFlag = qa(["list", "--nope"], target, env);
   assert.equal(unknownFlag.code, 2);
@@ -132,7 +148,7 @@ test("failures: worker exit halts, unknown flags and dirty init are errors", { t
   assert.equal(dirtyInit.code, 1);
   assert.match(dirtyInit.stderr, /dirty/);
 
-  const missingRounds = qa(["init", "--jobs", "1"], dirty.target, { QA_HOME: dirty.home });
+  const missingRounds = qa(["init", "--jobs", "1"], target, env);
   assert.equal(missingRounds.code, 1);
   assert.match(missingRounds.stderr, /--max-rounds is required/);
 });

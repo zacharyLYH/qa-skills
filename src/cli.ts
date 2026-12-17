@@ -1,17 +1,17 @@
 #!/usr/bin/env node
 import {
   cmdApply,
-  cmdCheckpoint,
   cmdCleanup,
   cmdConfig,
   cmdDiff,
   cmdDoctor,
   cmdHelp,
+  cmdInflight,
   cmdInit,
+  cmdKill,
   cmdList,
-  cmdSessionSet,
+  cmdRun,
   cmdStatus,
-  cmdTurn,
   cmdVersion,
 } from "./runner.ts";
 import { QaError, flagBool, parseArgv } from "./util.ts";
@@ -39,14 +39,14 @@ async function main(): Promise<number> {
       return await cmdDoctor(args);
     case "init":
       return await cmdInit(args);
-    case "turn":
-      return await cmdTurn(args);
-    case "session":
-      return await cmdSessionSet(args);
-    case "checkpoint":
-      return await cmdCheckpoint(args);
+    case "run":
+      return await cmdRun(args);
     case "status":
       return await cmdStatus(args);
+    case "inflight":
+      return await cmdInflight(args);
+    case "kill":
+      return await cmdKill(args);
     case "diff":
       return await cmdDiff(args);
     case "apply":
