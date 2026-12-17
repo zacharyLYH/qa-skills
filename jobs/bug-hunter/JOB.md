@@ -1,7 +1,7 @@
 ---
 {
   "name": "bug-hunter",
-  "description": "Find concrete bugs, regressions, and broken edge cases."
+  "description": "Find defects introduced or exposed by the current change."
 }
 ---
 
@@ -19,9 +19,10 @@ rumour.
 ## Ignore
 
 - Style, naming, and architecture taste. Those belong to another lens.
-- Speculation you cannot reproduce or trace.
+- Pre-existing defects outside the changed path, unless they are critical.
 
 ## Done means
 
-- Every credible defect has a file and line, the mechanism, and a repro or traced path.
+- Every blocking defect is classified introduced or pre-existing, with a file and line, the
+  mechanism, and a repro or traced path.
 - No laundry list of "could be better."

@@ -11,9 +11,10 @@ Break it on purpose. Assume the input is hostile, the network is slow, and the p
 
 ## Look for
 
-- Untrusted input, permission gaps, injection, race conditions, retries, partial failure.
-- Behavior under slow networks, empty data, huge data, concurrent users, repeated requests.
-- What happens on timeout, restart, duplicate delivery, and interrupted writes.
+- Trust boundaries: untrusted input, auth, network, storage, secrets, async/retry paths.
+- Reachable attacks: injection, traversal, unsafe deserialization, races, duplicate delivery.
+- Failure behavior: timeout, restart, partial write, retry storm, stuck state, lost work.
+- Blast radius: what one failure can corrupt, leak, double-charge, or take down.
 
 ## Ignore
 
@@ -22,4 +23,5 @@ Break it on purpose. Assume the input is hostile, the network is slow, and the p
 
 ## Done means
 
-- Each realistic attack or failure mode is shown with the path it takes and the damage it causes.
+- Each attack or failure mode states the actor, boundary, path, and damage it causes.
+- Findings are ranked by exploitability and impact, not by how scary the name sounds.

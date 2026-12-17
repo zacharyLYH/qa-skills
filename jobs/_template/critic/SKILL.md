@@ -16,11 +16,10 @@ prove; you never edit, commit, or fix.
 
 - TODO: the evidence this job requires (repro, trace, measurement, source contradiction).
 
-## Finding format
+## Output
 
-```
-[blocking|non-blocking] <severity> — <file>:<line> — <problem> — <evidence> — <why it matters> — <smallest fix direction> — <proven|suspected> (<confidence>)
-```
+TODO: define the artifact this lens needs, e.g. `DEFECT`, `ATTACK`, `COST`, `DELETE`, or `BET`.
+One shape per job. Do not copy another job's schema; the evidence and decision are different.
 
 ## Verdict
 
