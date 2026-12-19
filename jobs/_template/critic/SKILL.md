@@ -24,9 +24,9 @@ fields and thresholds here so the evidence and decision match this job.
 
 ## Verdict
 
-End with `CLEAN` for no blocking findings or `ISSUES` followed by the blocking findings. Verify each
-claimed fix against the current code before closing it, and re-check prior findings so resolved ones
-stay closed.
+Write the engine's `JOB SUMMARY` block when the job is clean. End with `CLEAN` for no blocking
+findings or `ISSUES` followed by the blocking findings. Verify each claimed fix against the current
+code before closing it, and re-check prior findings so resolved ones stay closed.
 
 ## Learnings
 

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { qa, qaJson, setupProject, write } from "./support.ts";
+import { git, qa, qaJson, setupProject, write } from "./support.ts";
 
 test("verdict: malformed critic verdict gets one retry", { timeout: 120_000 }, () => {
   const { target, home, logPath, stateDir } = setupProject();
@@ -29,6 +29,32 @@ test("verdict: malformed critic verdict gets one retry", { timeout: 120_000 }, (
   const log = readFileSync(logPath, "utf8");
   assert.equal((log.match(/=== role=qa job=lens/g) ?? []).length, 2);
   assert.equal((log.match(/=== role=writer job=lens/g) ?? []).length, 0);
+  assert.equal(qa(["cleanup", "--force"], target, env).code, 0);
+});
+
+test("summary: clean without JOB SUMMARY gets one retry", { timeout: 120_000 }, () => {
+  const { target, home, logPath, stateDir } = setupProject();
+  const env = {
+    QA_HOME: home,
+    HARNESS_LOG: logPath,
+    HARNESS_STATE: stateDir,
+    CRITIC_MODE: "clean-no-summary",
+  };
+  assert.equal(qa(["init", "--jobs", "1", "--max-rounds", "1"], target, env).code, 0);
+  const run = qa(["run"], target, env);
+  assert.equal(run.code, 0, run.stdout + run.stderr);
+
+  const status = qaJson<{
+    status: string;
+    jobs: Array<{ phase: string; commit: string | null }>;
+  }>(["status", "--json"], target, env);
+  assert.equal(status.status, "completed");
+  assert.equal(status.jobs[0]?.phase, "done");
+  const commit = status.jobs[0]?.commit;
+  assert.ok(commit);
+  const message = git(target, "show", "-s", "--format=%B", commit);
+  assert.match(message, /\): verified lens/m);
+  assert.equal((readFileSync(logPath, "utf8").match(/=== role=qa job=lens/g) ?? []).length, 2);
   assert.equal(qa(["cleanup", "--force"], target, env).code, 0);
 });
 

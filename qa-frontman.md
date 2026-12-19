@@ -43,6 +43,8 @@ Run commands from the target repo: `(cd "$USER_REPO" && "$QA" ...)`.
 ## Review and finish
 
 - `qa diff` shows the cumulative checkpoint diff; scope it with `--from` and `--to`.
+- Each checkpoint commit message is the job summary. Show it with
+  `git log --format='%h %s%n%b' <user_head>..<last_checkpoint>` and use it for the final commit.
 - Run `qa apply --dry-run`, then `qa apply` after an explicit human yes. Apply writes uncommitted
   changes to the user's branch.
 - Leave commits, merges, and pushes to the human.

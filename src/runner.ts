@@ -103,15 +103,46 @@ async function optionalRepoRoot(): Promise<string | null> {
   }
 }
 
-function parseVerdict(reply: string): "clean" | "issues" | "malformed" {
+function findVerdict(reply: string): { verdict: "clean" | "issues"; index: number } | null {
   const lines = reply.split(/\r?\n/);
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     const line = (lines[index] ?? "").trim();
     const match = /^[`*_]*(CLEAN|ISSUES)[`*_]*$/.exec(line);
-    if (match?.[1] === "CLEAN") return "clean";
-    if (match?.[1] === "ISSUES") return "issues";
+    if (match?.[1] === "CLEAN") return { verdict: "clean", index };
+    if (match?.[1] === "ISSUES") return { verdict: "issues", index };
   }
-  return "malformed";
+  return null;
+}
+
+function parseVerdict(reply: string): "clean" | "issues" | "malformed" {
+  return findVerdict(reply)?.verdict ?? "malformed";
+}
+
+function extractJobSummary(reply: string): string | null {
+  const verdict = findVerdict(reply);
+  if (verdict?.verdict !== "clean") return null;
+  const lines = reply.split(/\r?\n/);
+  let start = -1;
+  for (let index = verdict.index - 1; index >= 0; index -= 1) {
+    if (/^[`*_]*JOB SUMMARY[`*_]*$/i.test((lines[index] ?? "").trim())) {
+      start = index;
+      break;
+    }
+  }
+  if (start < 0) return null;
+  const body = lines.slice(start + 1, verdict.index);
+  if ((body[0] ?? "").trim().startsWith("```")) body.shift();
+  if ((body.at(-1) ?? "").trim().startsWith("```")) body.pop();
+  const summary = body.join("\n").trim();
+  return summary.length > 0 ? summary : null;
+}
+
+function checkpointMessage(queue: JobQueue, job: JobEntry, summary: string): string {
+  const prefix = `qa(${queue.run_id}/${job.name})`;
+  const [subject = "", ...body] = summary.split(/\r?\n/);
+  const rest = body.join("\n").trim();
+  const base = job.base_commit ? `\n\nBase: ${shortSha(job.base_commit)}` : "";
+  return `${prefix}: ${subject.trim()}${rest ? `\n\n${rest}` : ""}${base}`;
 }
 
 function writePromptFile(prompt: string): { file: string; cleanup: () => void } {
@@ -374,9 +405,10 @@ async function checkpointJob(
   root: string,
   queue: JobQueue,
   job: JobEntry,
+  summary: string,
   live: LivePage | null,
 ): Promise<void> {
-  const commit = await commitAll(job.worktree, `qa(${queue.run_id}/${job.name}): ${job.name} round ${job.round}`);
+  const commit = await commitAll(job.worktree, checkpointMessage(queue, job, summary));
   job.commit = commit;
   job.phase = "done";
 
@@ -451,9 +483,15 @@ async function runJob(
 
       let criticReply = critic.reply;
       let verdict = parseVerdict(criticReply);
-      if (verdict === "malformed") {
-        console.error(`[qa] ${job.name}: malformed critic verdict; one retry`);
-        live?.publish({ job: job.name, role: "qa", kind: "verdict", text: "malformed; one retry" });
+      let summary = verdict === "clean" ? extractJobSummary(criticReply) : null;
+      const retryReason = verdict === "malformed"
+        ? "malformed critic verdict"
+        : verdict === "clean" && summary === null
+          ? "clean critic verdict without JOB SUMMARY"
+          : null;
+      if (retryReason !== null) {
+        console.error(`[qa] ${job.name}: ${retryReason}; one retry`);
+        live?.publish({ job: job.name, role: "qa", kind: "verdict", text: `${retryReason}; one retry` });
         const retry = await invokeWorker(
           root,
           queue,
@@ -480,16 +518,25 @@ async function runJob(
         }
         criticReply = retry.reply;
         verdict = parseVerdict(criticReply);
+        summary = verdict === "clean" ? extractJobSummary(criticReply) : null;
         if (verdict === "malformed") {
           console.error(criticReply);
           live?.publish({ job: job.name, role: "qa", kind: "halt", text: "malformed after one retry" });
           return haltRun(root, queue, `malformed critic verdict after one retry for ${job.name} round ${job.round}`);
         }
+        if (verdict === "clean" && summary === null) {
+          console.error(criticReply);
+          live?.publish({ job: job.name, role: "qa", kind: "halt", text: "missing JOB SUMMARY after one retry" });
+          return haltRun(root, queue, `missing JOB SUMMARY after one retry for ${job.name} round ${job.round}`);
+        }
       }
       live?.publish({ job: job.name, role: "qa", kind: "verdict", text: verdict });
 
       if (verdict === "clean") {
-        await checkpointJob(root, queue, job, live);
+        if (summary === null) {
+          return haltRun(root, queue, `missing JOB SUMMARY for ${job.name} round ${job.round}`);
+        }
+        await checkpointJob(root, queue, job, summary, live);
         return true;
       }
 

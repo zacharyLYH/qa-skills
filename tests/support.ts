@@ -152,11 +152,20 @@ elif [ "$CRITIC_MODE" = "malformed-once" ]; then
     exit 0
   fi
   verdict="CLEAN"
+elif [ "$CRITIC_MODE" = "clean-no-summary" ]; then
+  marker="\${HARNESS_STATE:-/tmp}/no-summary-$QA_JOB"
+  if [ ! -f "$marker" ]; then
+    touch "$marker"
+    printf 'CLEAN\\n'
+    if [ -n "$session" ]; then echo "session: $session"; else echo "session: sess-$QA_JOB-qa"; fi
+    exit 0
+  fi
+  verdict="CLEAN"
 else
   if grep -q "writer-$QA_JOB" src.txt 2>/dev/null; then verdict="CLEAN"; else verdict="ISSUES"; fi
 fi
 if [ "$verdict" = "CLEAN" ]; then
-  printf 'CLEAN\\n'
+  printf 'JOB SUMMARY\\nverified %s\\n\\nChanged: src.txt\\nWhy: writer changed %s.\\nLeft: none\\n\\nCLEAN\\n' "$QA_JOB" "$QA_JOB"
 else
   printf 'ISSUES\\nfinding-%s\\n' "$QA_JOB"
 fi

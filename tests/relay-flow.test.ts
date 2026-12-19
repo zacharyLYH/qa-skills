@@ -47,6 +47,11 @@ test("run: full queue auto-run, resume, checkpoint, apply, cleanup", { timeout: 
     assert.equal(job.qa_session_id, `sess-${job.name}-qa`);
     assert.equal(job.writer_session_id, `sess-${job.name}-writer`);
     assert.ok(job.commit);
+    const message = git(target, "show", "-s", "--format=%B", job.commit);
+    assert.match(message, new RegExp(`^qa\\(${status.run_id}/${job.name}\\): verified ${job.name}`, "m"));
+    assert.match(message, /Changed: src\.txt/);
+    assert.match(message, new RegExp(`Why: writer changed ${job.name}\\.`));
+    assert.match(message, /Base: [0-9a-f]{7}/);
   }
   const secondWorktree = status.jobs[1]?.worktree;
   assert.ok(secondWorktree);

@@ -9,7 +9,8 @@
 - Let the engine own the queue loop. The frontman starts, watches, stops, reviews, applies, and
   cleans up; the Critic and Writer sessions inspect and edit code.
 - Keep durable state to `.qa/runs/<run_id>/job-queue.json` and `.qa/inflight.json`. Serve live
-  status from memory.
+  status from memory. A job's rationale is its checkpoint commit message; no summary files or
+  fields.
 - Keep `qa apply` as the only write to the user's branch, and leave applied changes uncommitted.
 - Discover jobs at runtime from `jobs/<name>/JOB.md`. Keep job definitions and their role/reference
   skills as data under `jobs/`; keep job names out of the engine and `qa.json`.
@@ -27,7 +28,8 @@
 - Treat every worker turn as an independent resumable session. Resume the stored session id on
   every later turn; surface a missing session or resume template as a halt.
 - Keep worker output as raw CLI text. Only the Critic's final `CLEAN` or `ISSUES` line ends a
-  round.
+  round. On `CLEAN`, the Critic also emits `JOB SUMMARY`; the engine turns it into the checkpoint
+  commit message.
 - Put worker tool allowlists in harness startup config in `qa.json` and in skill `allowed-tools`
   frontmatter. Keep Critic sessions read-only and Writer sessions scoped to the finding.
 

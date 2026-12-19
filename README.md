@@ -6,6 +6,9 @@ Critic returns `CLEAN`, then checkpoints and starts the next job. `qa run` serve
 page on loopback for status and per-job kill. After review, `qa apply` writes the checkpoint to the
 user's branch uncommitted, and `qa cleanup` removes temporary worktrees and branches.
 
+Each job ends in one checkpoint commit. Its message is the verified summary: what changed, why, and
+the exact base commit. There is no separate summary file or summary field.
+
 For setup and operation, read [qa-frontman.md](qa-frontman.md).
 
 ```mermaid

@@ -4,6 +4,21 @@ function roleTitle(role: Role): string {
   return role === "qa" ? "Critic" : "Writer";
 }
 
+function criticExitLines(): string[] {
+  return [
+    "Before your final verdict, if the job is clean, write a JOB SUMMARY block exactly like this:",
+    "",
+    "JOB SUMMARY",
+    "<one-line subject: what changed>",
+    "",
+    "Changed: <files and behavior>",
+    "Why: <verified reason>",
+    "Left: <none | open risks / deferred>",
+    "",
+    "Then end with a line containing exactly `CLEAN`. If blocking findings remain, skip the summary and end with `ISSUES`.",
+  ];
+}
+
 function referenceSection(job: ResolvedJob): string {
   if (job.references.length === 0) return "";
   return [
@@ -59,7 +74,7 @@ export function firstTurnPrompt(
     lines.push(
       "Inspect the current working tree and the diff since the job base commit (including any uncommitted Writer changes).",
       "Re-check prior findings and verify each claimed fix against the current code.",
-      "End your reply with a line containing exactly `CLEAN` or `ISSUES`.",
+      ...criticExitLines(),
     );
   } else {
     lines.push(
@@ -78,7 +93,7 @@ export function followupPrompt(role: Role, otherReply: string): string {
       otherReply,
       "",
       "Re-check the current code and prior findings. Verify every claimed fix against the current tree.",
-      "End your reply with a line containing exactly `CLEAN` or `ISSUES`.",
+      ...criticExitLines(),
       "",
     ].join("\n");
   }
@@ -94,8 +109,8 @@ export function followupPrompt(role: Role, otherReply: string): string {
 
 export function malformedVerdictPrompt(): string {
   return [
-    "Your previous reply needs a clear final verdict.",
-    "Reply again with the same findings and end with a line containing exactly `CLEAN` or `ISSUES`.",
+    "Your previous reply needs a clear final verdict and, when clean, a JOB SUMMARY block.",
+    "Reply again with the same findings. If clean, put JOB SUMMARY before the final `CLEAN`; otherwise end with `ISSUES`.",
     "",
   ].join("\n");
 }
